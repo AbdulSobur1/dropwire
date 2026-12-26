@@ -1,0 +1,21 @@
+[package]
+name = "dropwire"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Send a file straight to another computer, end-to-end encrypted"
+license = "MIT"
+repository = "https://github.com/AbdulSobur1/dropwire"
+readme = "README.md"
+keywords = ["p2p", "file-transfer", "iroh", "quic", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+iroh = "1.7.0"
+iroh-tickets = "1.0.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "time"] }
