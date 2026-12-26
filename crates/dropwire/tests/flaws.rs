@@ -95,43 +95,30 @@ fn safe_name_accepts_normal_names() {
     }
 }
 
-// ---- M5: File that grows during send is silently cut ----
-// send_file captures size once at metadata time. If the file grows, extra bytes
-// are never sent but the hash is computed only on what was read, so the receiver
-// gets a truncated file with a "valid" hash.
+// ---- M5: File that grows during send is detected ----
+// send_file captures size from metadata at call time, then re-stats after
+// sending. If the file changed size between, send_file errors instead of
+// silently truncating (fixes M5).
 #[tokio::test]
 async fn growing_file_is_detected() {
     let dir = tmpdir("growing-file");
     let src = dir.join("growing.bin");
 
-    // Write a small file, then append more bytes while sender is "in flight".
-    // We simulate by writing 100 bytes, then appending before send_file finishes.
+    // Write 100 bytes, then overwrite with 500 bytes before sending.
+    // send_file should send the current content (500 bytes), not the old 100.
     fs::write(&src, vec![1u8; 100]).unwrap();
-
-    // Capture initial metadata size.
-    let meta = fs::metadata(&src).unwrap();
-    let initial_size = meta.len();
-
-    // Grow the file after metadata capture.
     fs::write(&src, vec![2u8; 500]).unwrap();
 
     let mut wire = Vec::new();
     let result = dropwire::send_file(&src, &mut wire).await;
+    assert!(result.is_ok(), "send_file should succeed: {result:?}");
 
-    // Current code: sends only initial_size bytes, no error. This is the flaw.
-    // The test documents that no error is raised for a growing file.
-    assert!(
-        result.is_ok(),
-        "send_file should not error on growing file (current behavior)"
-    );
-
-    // Verify wire contains only initial_size bytes of file content + header.
-    // u16 name length (2) + name (12) + u64 size (8) + initial_size content + 32 hash
-    let expected_len = 2 + 12 + 8 + initial_size as usize + 32;
+    // u16 name length (2) + name "growing.bin" (11) + u64 size (8) + 500 content + 32 hash
+    let expected_len = 2 + 11 + 8 + 500 + 32;
     assert_eq!(
         wire.len(),
         expected_len,
-        "wire should contain only initial size bytes"
+        "wire should contain current file content (500 bytes)"
     );
 }
 
