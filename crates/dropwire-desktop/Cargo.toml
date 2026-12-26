@@ -1,0 +1,7 @@
+[package]
+name = "dropwire-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "dropwire desktop app (Tauri) - thin UI over dropwire-core"
+
+[dependencies]

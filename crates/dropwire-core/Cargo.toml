@@ -1,0 +1,10 @@
+[package]
+name = "dropwire-core"
+version = "0.1.0"
+edition = "2024"
+description = "dropwire core library: all transfer logic, no terminal or UI code"
+
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
