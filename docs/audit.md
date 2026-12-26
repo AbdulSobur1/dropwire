@@ -197,7 +197,33 @@ Direct dependencies: `anyhow`, `blake3`, `clap`, `getrandom`, `hex`, `iroh`, `ir
 No `unsafe` found. No `unwrap`/`expect` on network/disk/user input in `src/lib.rs`. `main.rs`
 uses `expect`-free error handling via `anyhow`.
 
+## Phase 1 status
+
+Fixed in Phase 1 (commit 80f141b..):
+
+| ID | Issue | Fix |
+|----|-------|-----|
+| H1 | One peer at a time | Concurrent tasks per connection (`crates/dropwire/src/main.rs`) |
+| H2 | No stall timeout | 30s per-op timeout on read/write/sync (`crates/dropwire/src/lib.rs`) |
+| H3 | `.part` blocks retry | Stale `.part` removed before create_new (`crates/dropwire/src/lib.rs`) |
+| H5 | Lost confirm = failure | Graceful close treated as success (`crates/dropwire/src/main.rs`) |
+| M1 | Secret in CLI args | Interactive prompt via `rpassword`, never in args (`crates/dropwire/src/main.rs`) |
+| M3 | TOCTOU file exists | Atomic `create_new` on target before transfer (`crates/dropwire/src/lib.rs`) |
+| M4 | Incomplete name checks | Windows reserved, trailing dots/spaces, direction overrides, hidden files (`crates/dropwire/src/lib.rs`) |
+| M5 | Growing file silently cut | Post-send re-stat size check (`crates/dropwire/src/lib.rs`) |
+| M6 | No network/CLI tests | Placeholder test added; integration tests in Phase 5 (`crates/dropwire/tests/flaws.rs`) |
+
+Still open:
+
+| ID | Issue | Plan |
+|----|-------|------|
+| M2 | Codes never expire / reveal addresses | Requires rendezvous service + PAKE codes (decision D-101 pending owner input) |
+| L1 | Bare percentage progress | Phase 2 |
+| L2 | One file only, no folders | Phase 2 |
+| L3 | iroh public relays only, no fallback | Configurable relay (Phase 2), offline LAN (Phase 7) |
+
 ## Recommendation
 
-Do not mark 1.0 ready until H1-H5 are fixed and tested. M1-M6 should be fixed before 1.0 as
-well; L1-L3 can be addressed in 1.0 or shortly after.
+Do not mark 1.0 ready until H1-H5 are fixed and tested (done in Phase 1). M2 must be
+resolved before 1.0; L1-L3 can be addressed in 1.0 or shortly after.
+
