@@ -46,7 +46,7 @@ pub async fn send_file<W: AsyncWrite + Unpin>(path: &Path, out: &mut W) -> Resul
 }
 
 /// Rejects names that could write outside the target folder.
-fn safe_name(name: &str) -> bool {
+pub fn safe_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.chars().any(|c| c.is_control() || "/\\:".contains(c))
 }
 
