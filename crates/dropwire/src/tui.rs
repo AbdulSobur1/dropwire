@@ -627,7 +627,6 @@ async fn send_task(
                 });
             }
         }
-
     }
 
     endpoint.close().await;
