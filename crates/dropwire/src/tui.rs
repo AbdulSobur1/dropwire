@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 /// Exact ASCII logo — do not redraw.
 const LOGO: &str = "\
@@ -49,6 +50,9 @@ const MUTED: Color = Color::DarkGray;
 const STATUS_GREEN: Color = Color::Green;
 const STATUS_YELLOW: Color = Color::Yellow;
 const STATUS_RED: Color = Color::Red;
+
+/// Codes expire after this duration (no rendezvous / PAKE yet).
+const CODE_EXPIRY: Duration = Duration::from_hours(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Direction {
@@ -568,7 +572,8 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
 // Build the iroh endpoint (direct + relay).
 // --- Background network tasks ---
 
-/// Send task: bind endpoint, create ticket, accept connections, serve each via dropwire-core.
+/// Send task: bind endpoint, create ticket, accept one connection,
+/// serve via dropwire-core, stop after a successful transfer.
 async fn send_task(
     files: Vec<(PathBuf, String)>,
     secret: [u8; 16],
@@ -589,30 +594,43 @@ async fn send_task(
         secret_hex,
     });
 
-    while let Some(incoming) = endpoint.accept().await {
-        let event_tx = event_tx.clone();
+    let started_at = Instant::now();
+    let mut confirmed = false;
+    while !confirmed {
+        if started_at.elapsed() > CODE_EXPIRY {
+            let _ = event_tx.send(NetEvent::TransferFailed {
+                id: 0,
+                error: "code expired".to_string(),
+            });
+            break;
+        }
+        let incoming = match endpoint.accept().await {
+            Some(i) => i,
+            None => break,
+        };
         let files = files.clone();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<bool>();
+        let event_tx_after = event_tx.clone();
         tokio::spawn(async move {
-            match serve_connection(incoming, &secret, files, event_tx.clone()).await {
-                Ok(true) => {
-                    let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
-                }
-                Ok(false) => {
-                    let _ = event_tx.send(NetEvent::TransferFailed {
-                        id: 0,
-                        error: "delivery unconfirmed".to_string(),
-                    });
-                }
-                Err(e) => {
-                    let _ = event_tx.send(NetEvent::TransferFailed {
-                        id: 0,
-                        error: e.to_string(),
-                    });
-                }
-            }
+            let (_dummy_tx, _dummy_rx) = mpsc::unbounded_channel::<NetEvent>();
+            let result = serve_connection(incoming, &secret, files, _dummy_tx).await;
+            let _ = done_tx.send(result.unwrap_or(false));
         });
+        if let Some(ok) = done_rx.recv().await {
+            confirmed = ok;
+            if ok {
+                let _ = event_tx_after.send(NetEvent::TransferComplete { id: 0 });
+            } else {
+                let _ = event_tx_after.send(NetEvent::TransferFailed {
+                    id: 0,
+                    error: "delivery unconfirmed".to_string(),
+                });
+            }
+        }
+
     }
 
+    endpoint.close().await;
     Ok(())
 }
 
@@ -689,7 +707,8 @@ async fn receive_task(
         let _ = saved_names;
         // Confirm delivery to the sender.
         tx.write_all(b"ok").await?;
-        tx.flush().await?;
+        tx.finish()?;
+        let _ = timeout(Duration::from_secs(5), tx.stopped()).await;
     } else {
         tx.write_all(b"N").await?;
         tx.flush().await?;
