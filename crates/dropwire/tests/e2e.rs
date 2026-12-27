@@ -198,3 +198,74 @@ fn receiver_sees_manifest_before_accepting() {
     let _ = sender.kill();
     let _ = sender.wait();
 }
+
+/// Spawn `dropwire send -`, reading stdin from `stdin_file`, writing the
+/// ticket/secret to sender.out in `dir`. Returns the child (kept running).
+fn start_sender_stdin(dir: &Path, stdin_file: &Path) -> Child {
+    Command::new(bin())
+        .arg("send")
+        .arg("-")
+        .stdin(Stdio::from(fs::File::open(stdin_file).unwrap()))
+        .stdout(Stdio::from(fs::File::create(dir.join("sender.out")).unwrap()))
+        .stderr(Stdio::from(fs::File::create(dir.join("sender.err")).unwrap()))
+        .spawn()
+        .unwrap()
+}
+
+/// Run `dropwire receive <ticket> --stdout --yes --secret-file <secret_file>`,
+// capturing stdout to `out_file` in `dir`. Returns exit code + stdout bytes.
+fn run_receiver_stdout(
+    dir: &Path,
+    ticket: &str,
+    secret_file: &Path,
+    out_file: &Path,
+) -> (i32, Vec<u8>) {
+    let mut cmd = Command::new(bin());
+    cmd.arg("receive")
+        .arg(ticket)
+        .arg("--stdout")
+        .arg("--yes")
+        .arg("--secret-file")
+        .arg(secret_file)
+        .stdout(Stdio::from(fs::File::create(out_file).unwrap()))
+        .stderr(Stdio::from(fs::File::create(dir.join("recv.err")).unwrap()));
+    let mut child = cmd.spawn().unwrap();
+    let code = wait_child(&mut child, Duration::from_secs(60)).unwrap_or(-999);
+    let bytes = fs::read(out_file).unwrap_or_default();
+    (code, bytes)
+}
+
+#[test]
+fn stream_pipe_matches_input() {
+    if std::env::var("DROPWIRE_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = tmpdir("pipe");
+    let input = dir.join("input.bin");
+    // Unknown total size; use > one CHUNK to exercise chunking.
+    let data: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
+    fs::write(&input, &data).unwrap();
+
+    let mut sender = start_sender_stdin(&dir, &input);
+    assert!(
+        wait_for(Duration::from_secs(30), || parse_ticket_secret(&dir).is_some()),
+        "sender did not print ticket/secret"
+    );
+    let (ticket, secret) = parse_ticket_secret(&dir).unwrap();
+
+    let secret_file = dir.join("secret.txt");
+    fs::write(&secret_file, format!("{}\n", secret)).unwrap();
+    let out_file = dir.join("received.bin");
+    let (code, got) = run_receiver_stdout(&dir, &ticket, &secret_file, &out_file);
+    assert_eq!(code, 0, "pipe receiver should succeed");
+    assert_eq!(got, data, "pipe output must match input exactly");
+
+    let sender_out = fs::read_to_string(dir.join("sender.out")).unwrap_or_default();
+    assert!(
+        sender_out.contains("sent") || sender_out.contains("\"status\":\"received\""),
+        "sender should report completion: {sender_out}"
+    );
+
+    let _ = sender.kill();
+    let _ = sender.wait();
+}
