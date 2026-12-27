@@ -229,8 +229,18 @@ Fixed in Phase 2:
 | L2 | One file only, no folders | Manifest v2 protocol; `send_paths`/`receive_paths` for files + folders (`crates/dropwire/src/lib.rs`, `main.rs`) |
 | L3 | iroh public relays only | `DROPWIRE_RELAY` env var for custom relay (`crates/dropwire/src/main.rs`) |
 
-## Recommendation
+## v0.2 interim (M2 option 3, decision D-010)
 
-Do not mark 1.0 ready until H1-H5 are fixed and tested (done in Phase 1). M2 must be
-resolved before 1.0.
+Best-effort batch without a rendezvous service. Proper fix (rendezvous + PAKE +
+short codes) deferred to 1.1 (D-101).
+
+| ID | Issue | Fix |
+|----|-------|-----|
+| M2a | Wrong-secret peer blocks a good one | `select!` on accept vs done; wrong-secret attempts are `Err` and do not end the loop (`main.rs`) |
+| M2b | "sent" claimed on lost ack | Success reported only after valid `"ok"`; otherwise "delivery unconfirmed", non-zero exit (`main.rs`) |
+| M2c | No accept-before-write | Receiver prints names + total size and prompts before any write (`main.rs`) |
+| M2d | Foreign `.part` clobbered | `DWPR` marker; refuse to replace a `.part` dropwire did not create (`lib.rs`) |
+| M2e | Codes never expire | Default 1-hour `CODE_EXPIRY`; address visibility documented (`main.rs`) |
+
+Still open for 1.0: M2 (rendezvous + PAKE, D-101). 1.0 is NOT ready while M2 is open.
 
