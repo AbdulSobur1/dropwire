@@ -1,14 +1,19 @@
 //! Interactive terminal UI for dropwire (Option B — single column).
 //!
-//! Layout: header at top, transfer list in the middle, status line,
-//! command input at the bottom. "/" opens a command popup above the input.
+//! Layout:
+//!   header : block-letter DROPWIRE logo + title
+//!   body   : welcome panel / send-code panel / transfer cards
+//!   status : one line
+//!   input  : "> " prompt, pinned at the bottom
 //!
 //! All transfer logic delegates to `dropwire-core`. This module handles
 //! terminal rendering, input, and orchestration only.
 
 use anyhow::{Context, Result};
+use arboard::Clipboard;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -25,30 +30,100 @@ use iroh::{
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction as LayoutDirection, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
-use std::cmp::min;
 use std::collections::VecDeque;
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-/// Exact ASCII logo — do not redraw.
-const LOGO: &str = "\
-╔╦╗╦═╗╔═╗╔═╗╦ ╦╦╦═╗╔═╗
- ║║╠╦╝║ ║╠═╝║║║║╠╦╝║╣
-═╩╝╩╚═╚═╝╩  ╚╩╝╩╩╚═╚═╝";
+/// Block-letter font: every letter is 6 cells wide and 7 cells tall.
+const LETTER_D: &[&str] = &[
+    "██████",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██████",
+];
+const LETTER_R: &[&str] = &[
+    "██████",
+    "██  ██",
+    "██  ██",
+    "██████",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+];
+const LETTER_O: &[&str] = &[
+    "██████",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+    "██████",
+];
+const LETTER_P: &[&str] = &[
+    "██████",
+    "██  ██",
+    "██  ██",
+    "██████",
+    "██    ",
+    "██    ",
+    "██    ",
+];
+const LETTER_W: &[&str] = &[
+    "██  ██",
+    "██  ██",
+    "███ ██",
+    "██ ███",
+    "██  ██",
+    "██  ██",
+    "██  ██",
+];
+const LETTER_I: &[&str] = &[
+    "██████",
+    "  ██  ",
+    "  ██  ",
+    "  ██  ",
+    "  ██  ",
+    "  ██  ",
+    "██████",
+];
+const LETTER_E: &[&str] = &[
+    "██████",
+    "██    ",
+    "██    ",
+    "██████",
+    "██    ",
+    "██    ",
+    "██████",
+];
+
+const LETTER_HEIGHT: usize = 7;
+
+/// Codes expire after this duration (no rendezvous / PAKE yet).
+const CODE_EXPIRY: Duration = Duration::from_hours(1);
+
+const PALETTE_COMMANDS: &[(&str, &str)] = &[
+    ("/send <path>", "send a file or folder"),
+    ("/receive <ticket>", "receive a transfer"),
+    ("/help", "show help"),
+    ("/quit", "exit dropwire"),
+];
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
@@ -56,21 +131,27 @@ const STATUS_GREEN: Color = Color::Green;
 const STATUS_YELLOW: Color = Color::Yellow;
 const STATUS_RED: Color = Color::Red;
 
-/// Codes expire after this duration (no rendezvous / PAKE yet).
-const CODE_EXPIRY: Duration = Duration::from_hours(1);
+const GRADIENT: [Color; 6] = [
+    Color::Cyan,
+    Color::LightCyan,
+    Color::Blue,
+    Color::LightBlue,
+    Color::Magenta,
+    Color::LightMagenta,
+];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direction {
     Incoming,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkType {
     Direct,
     Relay,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Waiting,
     Complete,
@@ -97,70 +178,45 @@ struct Transfer {
     accept_tx: Option<mpsc::UnboundedSender<bool>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Command,
+}
+
 #[derive(Clone, Debug)]
 struct App {
-    screen: Screen,
+    mode: Mode,
+    command: String,
+    palette_sel: usize,
     transfers: Vec<Transfer>,
     next_id: u64,
-    command: String,
-    show_popup: bool,
-    popup_filter: String,
+    selected_transfer: usize,
+    status: String,
+    error: Option<String>,
+    ticket: Option<String>,
+    secret_hex: Option<String>,
     asking_secret: bool,
     secret_input: String,
-    selected_transfer: usize,
-    error: Option<String>,
-    status_message: Option<String>,
-    ticket: Option<String>,
-    send_secret: Option<[u8; 16]>,
-    secret_hex: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Screen {
-    Empty,
-    Transfers,
-    Error,
-}
-
-// --- messages between TUI loop and background network task ---
-
-enum NetEvent {
-    TicketReady {
-        ticket: String,
-        secret_hex: String,
-    },
-    IncomingConnection {
-        id: u64,
-        files: Vec<Entry>,
-        link_type: LinkType,
-        accept_tx: mpsc::UnboundedSender<bool>,
-    },
-    TransferComplete {
-        id: u64,
-    },
-    TransferFailed {
-        id: u64,
-        error: String,
-    },
+    copy_notice: Option<(String, Instant)>,
 }
 
 impl App {
     fn new() -> Self {
         Self {
-            screen: Screen::Empty,
+            mode: Mode::Normal,
+            command: String::new(),
+            palette_sel: 0,
             transfers: Vec::new(),
             next_id: 0,
-            command: String::new(),
-            show_popup: false,
-            popup_filter: String::new(),
+            selected_transfer: 0,
+            status: String::new(),
+            error: None,
+            ticket: None,
+            secret_hex: None,
             asking_secret: false,
             secret_input: String::new(),
-            selected_transfer: 0,
-            error: None,
-            status_message: None,
-            ticket: None,
-            send_secret: None,
-            secret_hex: None,
+            copy_notice: None,
         }
     }
 }
@@ -186,6 +242,26 @@ fn speed_graph(samples: &[(Instant, u64)], width: usize) -> String {
     } else {
         out
     }
+}
+
+/// Build the block-letter "DROPWIRE" logo. Returns one String per row.
+fn logo_lines(compact: bool) -> Vec<String> {
+    if compact {
+        return vec!["DROPWIRE".to_string()];
+    }
+    let letters: &[&[&str]] = &[
+        LETTER_D, LETTER_R, LETTER_O, LETTER_P, LETTER_W, LETTER_I, LETTER_R, LETTER_E,
+    ];
+    let mut lines = vec![String::new(); LETTER_HEIGHT];
+    for (i, letter) in letters.iter().enumerate() {
+        for (row, cells) in letter.iter().enumerate() {
+            if i > 0 {
+                lines[row].push(' ');
+            }
+            lines[row].push_str(cells);
+        }
+    }
+    lines
 }
 
 /// Public entry point: sets up terminal, runs the async app, restores terminal.
@@ -243,6 +319,16 @@ async fn run_app_inner(
             handle_net_event(event, app)?;
         }
 
+        // Clear transient copy notices.
+        let expired = app
+            .copy_notice
+            .as_ref()
+            .map(|(_, when)| when.elapsed() > Duration::from_secs(2))
+            .unwrap_or(false);
+        if expired {
+            app.copy_notice = None;
+        }
+
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -254,11 +340,31 @@ async fn handle_key(
     app: &mut App,
     net_event_tx: &mpsc::UnboundedSender<NetEvent>,
 ) -> Result<bool> {
+    // Windows emits both Press and Release for every key; only act on Press.
+    if key.kind != KeyEventKind::Press {
+        return Ok(false);
+    }
+
+    // Ctrl+C always quits.
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
         return Ok(true);
     }
 
-    // While asking for secret (receive flow): capture hidden input.
+    // Ctrl+Y copies the send ticket to the clipboard.
+    if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('y') {
+        if let Some(ticket) = app.ticket.as_deref().filter(|t| !t.is_empty()) {
+            let copied = copy_to_clipboard(ticket).is_ok();
+            let msg = if copied {
+                "ticket copied to clipboard".to_string()
+            } else {
+                "clipboard unavailable — select the ticket to copy".to_string()
+            };
+            app.copy_notice = Some((msg, Instant::now()));
+        }
+        return Ok(false);
+    }
+
+    // While typing the receive secret: capture hidden input.
     if app.asking_secret {
         match key.code {
             KeyCode::Enter => {
@@ -270,7 +376,6 @@ async fn handle_key(
                         Ok(b) if b.len() == 16 => <[u8; 16]>::try_from(b.as_slice()).unwrap(),
                         _ => {
                             app.error = Some("secret must be 16 hex bytes".to_string());
-                            app.screen = Screen::Error;
                             return Ok(false);
                         }
                     };
@@ -290,6 +395,7 @@ async fn handle_key(
             KeyCode::Esc => {
                 app.asking_secret = false;
                 app.secret_input.clear();
+                app.mode = Mode::Normal;
             }
             KeyCode::Char(c) => {
                 app.secret_input.push(c);
@@ -299,32 +405,57 @@ async fn handle_key(
         return Ok(false);
     }
 
-    // While command popup is open.
-    if app.show_popup {
+    // While the command palette is open.
+    if app.mode == Mode::Command {
+        let filtered = filtered_commands(app);
         match key.code {
             KeyCode::Esc => {
-                app.show_popup = false;
-                app.popup_filter.clear();
+                app.mode = Mode::Normal;
+                app.command.clear();
+                app.palette_sel = 0;
             }
             KeyCode::Enter => {
                 let cmd = app.command.trim().to_string();
-                app.show_popup = false;
-                app.popup_filter.clear();
+                app.mode = Mode::Normal;
                 app.command.clear();
+                app.palette_sel = 0;
                 if !cmd.is_empty() {
                     let event_tx = net_event_tx.clone();
                     return execute_command(cmd, app, event_tx).await;
                 }
             }
+            KeyCode::Tab => {
+                // Tab runs the highlighted command (same as Enter).
+                if let Some((cmd, _)) = filtered.get(app.palette_sel) {
+                    let cmd = cmd.to_string();
+                    app.mode = Mode::Normal;
+                    app.command.clear();
+                    app.palette_sel = 0;
+                    let event_tx = net_event_tx.clone();
+                    return execute_command(cmd, app, event_tx).await;
+                }
+            }
+            KeyCode::Up => {
+                if !filtered.is_empty() {
+                    app.palette_sel = (app.palette_sel + filtered.len() - 1) % filtered.len();
+                }
+            }
+            KeyCode::Down => {
+                if !filtered.is_empty() {
+                    app.palette_sel = (app.palette_sel + 1) % filtered.len();
+                }
+            }
             KeyCode::Backspace => {
-                app.popup_filter.pop();
-                app.command = app.popup_filter.clone();
+                if app.command.len() > 1 {
+                    // Keep the leading "/".
+                    app.command.pop();
+                }
+                app.palette_sel = 0;
             }
             KeyCode::Char(c) => {
-                app.popup_filter.push(c);
-                app.command = app.popup_filter.clone();
+                app.command.push(c);
+                app.palette_sel = 0;
             }
-            KeyCode::Tab => {}
             _ => {}
         }
         return Ok(false);
@@ -333,19 +464,17 @@ async fn handle_key(
     // Normal mode.
     match key.code {
         KeyCode::Char('/') => {
-            app.show_popup = true;
-            app.popup_filter.clear();
-            app.command.clear();
+            app.mode = Mode::Command;
+            app.command = "/".to_string();
+            app.palette_sel = 0;
         }
         KeyCode::Char('q') => {
             return Ok(true);
         }
         KeyCode::Char('?') => {
-            app.status_message = Some(
-                "/: palette   /send <path>   /receive <ticket>   /help   /quit\n\
-                 q: quit   ?: help   ↑↓: navigate   A: accept   D: decline"
-                    .to_string(),
-            );
+            app.status =
+                "/: palette   /send <path>   /receive <ticket>   /help   /quit   q: quit   ?: help"
+                    .to_string();
         }
         KeyCode::Char('a') => {
             let accept_tx = app.transfers.get(app.selected_transfer).and_then(|t| {
@@ -401,40 +530,59 @@ async fn handle_key(
     }
     Ok(false)
 }
+
+fn filtered_commands(app: &App) -> Vec<(&'static str, &'static str)> {
+    let filter = app.command.trim_start_matches('/');
+    let filter = filter.to_lowercase();
+    if filter.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cmd, _)| {
+            let first = cmd
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/');
+            first.to_lowercase().starts_with(&filter)
+        })
+        .collect()
+}
+
 async fn execute_command(
     cmd: String,
     app: &mut App,
     net_event_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<bool> {
-    match cmd.as_str() {
-        "/quit" | "/q" => return Ok(true),
-        "/help" | "/?" => {
-            app.status_message = Some(
-                "/send <path>   send a file or folder\n\
-                 /receive <ticket>   download a transfer\n\
-                 /help           show this help\n\
-                 /quit           exit dropwire\n\
-                 A/D             accept/decline incoming\n\
-                 q               quit   ?               help"
-                    .to_string(),
-            );
+    let cmd = cmd.trim_start_matches('/');
+
+    match cmd {
+        "quit" | "q" => return Ok(true),
+        "help" => {
+            app.status = "/send <path>   send a file or folder\n\
+                         /receive <ticket>   download a transfer\n\
+                         /help           show this help\n\
+                         /quit           exit dropwire\n\
+                         A/D             accept/decline incoming\n\
+                         q               quit   ?               help"
+                .to_string();
             return Ok(false);
         }
         _ => {}
     }
 
-    if let Some(path) = cmd.strip_prefix("/send ") {
+    if let Some(path) = cmd.strip_prefix("send ") {
         let path = path.trim();
         if path.is_empty() {
             app.error = Some("usage: /send <path>".to_string());
-            app.screen = Screen::Error;
             return Ok(false);
         }
         let send_path = PathBuf::from(path);
 
         if !send_path.exists() {
             app.error = Some(format!("{path} does not exist"));
-            app.screen = Screen::Error;
             return Ok(false);
         }
 
@@ -457,13 +605,11 @@ async fn execute_command(
 
         if send_paths.is_empty() {
             app.error = Some("no files to send".to_string());
-            app.screen = Screen::Error;
             return Ok(false);
         }
 
         let mut s = [0u8; 16];
         getrandom::fill(&mut s).context("failed to generate secret")?;
-        app.send_secret = Some(s);
         app.secret_hex = Some(hex_encode(s));
 
         let event_tx = net_event_tx.clone();
@@ -472,26 +618,29 @@ async fn execute_command(
                 eprintln!("send error: {e:#}");
             }
         });
-        app.screen = Screen::Transfers;
-        app.status_message = Some("preparing send…".to_string());
+        app.status = "preparing send…".to_string();
         Ok(false)
-    } else if let Some(ticket) = cmd.strip_prefix("/receive ") {
+    } else if let Some(ticket) = cmd.strip_prefix("receive ") {
         let ticket = ticket.trim();
         if ticket.is_empty() {
             app.error = Some("usage: /receive <ticket>".to_string());
-            app.screen = Screen::Error;
             return Ok(false);
         }
         app.ticket = Some(ticket.to_string());
         app.asking_secret = true;
         app.secret_input.clear();
-        app.status_message = Some("enter secret (hidden):".to_string());
+        app.status = "enter secret (hidden):".to_string();
         Ok(false)
     } else {
         app.error = Some(format!("unknown command: {cmd}"));
-        app.screen = Screen::Error;
         Ok(false)
     }
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), arboard::Error> {
+    let mut clipboard = Clipboard::new()?;
+    clipboard.set_text(text.to_string())?;
+    Ok(())
 }
 
 fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
@@ -499,8 +648,7 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
         NetEvent::TicketReady { ticket, secret_hex } => {
             app.ticket = Some(ticket);
             app.secret_hex = Some(secret_hex);
-            app.screen = Screen::Transfers;
-            app.status_message = Some("Sending… waiting for connections.".to_string());
+            app.status = "Sending… waiting for connections.".to_string();
         }
         NetEvent::IncomingConnection {
             id,
@@ -508,7 +656,6 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
             link_type,
             accept_tx,
         } => {
-            app.screen = Screen::Transfers;
             let transfer_files: Vec<TransferFile> = files
                 .iter()
                 .map(|e| TransferFile {
@@ -519,11 +666,7 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
                 })
                 .collect();
             let total_size: u64 = files.iter().map(|e| e.size).sum();
-            app.status_message = Some(format!(
-                "incoming: {} files, {}",
-                files.len(),
-                human(total_size)
-            ));
+            app.status = format!("incoming: {} files, {}", files.len(), human(total_size));
             app.transfers.push(Transfer {
                 id,
                 direction: Direction::Incoming,
@@ -545,7 +688,7 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
                     f.status = Status::Complete;
                 }
             }
-            app.status_message = Some("transfer complete".to_string());
+            app.status = "transfer complete".to_string();
         }
         NetEvent::TransferFailed { id, error } => {
             if let Some(t) = app.transfers.iter_mut().find(|t| t.id == id) {
@@ -568,13 +711,11 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
             } else {
                 app.error = Some(format!("transfer failed: {error}"));
             }
-            app.screen = Screen::Error;
         }
     }
     Ok(())
 }
 
-// Build the iroh endpoint (direct + relay).
 // --- Background network tasks ---
 
 /// Send task: bind endpoint, advertise a ticket, accept connections
@@ -614,7 +755,7 @@ async fn send_task(
     let mut join_set = JoinSet::new();
 
     // Accept connections concurrently, re-checking expiry between accepts.
-    while !confirmed.load(std::sync::atomic::Ordering::Relaxed) {
+    while !confirmed.load(Ordering::Relaxed) {
         if started_at.elapsed() > CODE_EXPIRY {
             let _ = event_tx.send(NetEvent::TransferFailed {
                 id: 0,
@@ -634,7 +775,7 @@ async fn send_task(
         join_set.spawn(async move {
             let result = serve_connection(incoming, &secret, files).await;
             if result.unwrap_or(false) {
-                confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
+                confirmed.store(true, Ordering::Relaxed);
                 let _ = event_tx_after.send(NetEvent::TransferComplete { id: 0 });
             } else {
                 let _ = event_tx_after.send(NetEvent::TransferFailed {
@@ -645,7 +786,6 @@ async fn send_task(
         });
     }
 
-    // Let in-flight connections complete; endpoint.close() aborts the rest.
     drop(join_set);
     endpoint.close().await;
     Ok(())
@@ -711,7 +851,7 @@ async fn receive_task(
         tx.write_all(b"Y").await?;
         tx.flush().await?;
         let saved = read_file_data(&mut rx, &entries, &dir).await?;
-        let saved_names: Vec<String> = saved
+        let _saved_names: Vec<String> = saved
             .iter()
             .filter_map(|p| {
                 p.file_name()
@@ -720,7 +860,6 @@ async fn receive_task(
             })
             .collect();
         let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
-        let _ = saved_names;
         // Confirm delivery to the sender.
         tx.write_all(b"ok").await?;
         tx.finish()?;
@@ -771,173 +910,252 @@ fn detect_link_type(conn: &Connection, ticket: &EndpointTicket) -> &'static str 
 
 // --- Rendering ---
 
-fn render_ui(f: &mut ratatui::Frame, app: &App) {
+fn render_ui(f: &mut Frame, app: &App) {
+    let size = f.size();
+    let compact = size.width < 70;
+
+    let logo_h = if compact { 1 } else { LETTER_HEIGHT as u16 };
+    let filtered = if app.mode == Mode::Command {
+        filtered_commands(app)
+    } else {
+        Vec::new()
+    };
+    let popup_h: u16 = if app.mode == Mode::Command {
+        (filtered.len() as u16 + 2).clamp(2, 8)
+    } else {
+        0
+    };
     let chunks = Layout::default()
         .direction(LayoutDirection::Vertical)
         .constraints([
-            Constraint::Length(4),
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(logo_h + 2), // logo + title
+            Constraint::Min(0),             // body
+            Constraint::Length(popup_h),    // palette
+            Constraint::Length(1),          // status
+            Constraint::Length(1),          // input
         ])
-        .split(f.size());
+        .split(size);
 
-    render_header(f, chunks[0], app);
+    render_header(f, chunks[0], app, compact);
     render_body(f, chunks[1], app);
-    render_status(f, chunks[2], app);
-    render_command(f, chunks[3], app);
+    if app.mode == Mode::Command {
+        render_command_popup(f, chunks[2], app, &filtered);
+    }
+    render_status(f, chunks[3], app);
+    render_input(f, chunks[4], app);
 }
 
-fn render_header(f: &mut ratatui::Frame, area: Rect, _app: &App) {
-    let logo_lines: Vec<&str> = LOGO.lines().collect();
-    let logo_text: Vec<Line> = logo_lines
-        .iter()
-        .map(|l| Line::from(Span::raw(*l)))
-        .collect();
-    let logo = Paragraph::new(logo_text).block(Block::default().borders(Borders::NONE));
+fn render_header(f: &mut Frame, area: Rect, _app: &App, compact: bool) {
+    let lines = logo_lines(compact);
+    let mut logo_spans: Vec<Line> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let color = GRADIENT[i % GRADIENT.len()];
+        logo_spans.push(Line::from(Span::styled(
+            line.as_str(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
+    }
+    let logo = Paragraph::new(logo_spans).block(Block::default().borders(Borders::NONE));
 
     let title = Paragraph::new("dropwire v0.2.0")
         .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
         .block(Block::default().borders(Borders::NONE));
 
-    let chunks = Layout::default()
-        .direction(LayoutDirection::Vertical)
-        .constraints([
-            Constraint::Length(logo_lines.len() as u16),
-            Constraint::Length(1),
-        ])
-        .split(area);
-
-    f.render_widget(logo, chunks[0]);
-    f.render_widget(title, chunks[1]);
-}
-
-fn render_body(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    match app.screen {
-        Screen::Empty => render_empty(f, area),
-        Screen::Transfers => render_transfers(f, area, app),
-        Screen::Error => render_error(f, area, app),
+    if compact {
+        let inner = Layout::default()
+            .direction(LayoutDirection::Horizontal)
+            .constraints([Constraint::Length(10), Constraint::Min(0)])
+            .split(area);
+        f.render_widget(logo, inner[0]);
+        f.render_widget(title, inner[1]);
+    } else {
+        let inner = Layout::default()
+            .direction(LayoutDirection::Vertical)
+            .constraints([
+                Constraint::Length(lines.len() as u16),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        f.render_widget(logo, inner[0]);
+        f.render_widget(title, inner[1]);
     }
 }
 
-fn render_empty(f: &mut ratatui::Frame, area: Rect) {
-    let text = vec![
+fn render_body(f: &mut Frame, area: Rect, app: &App) {
+    if app.error.is_some() {
+        render_error(f, area, app);
+        return;
+    }
+    let has_ticket = app.ticket.is_some();
+    let has_transfers = !app.transfers.is_empty();
+
+    if !has_ticket && !has_transfers {
+        render_welcome(f, area);
+        return;
+    }
+
+    if has_ticket {
+        render_ticket(f, area, app);
+    }
+    if has_transfers {
+        render_transfers(f, area, app);
+    }
+}
+
+fn render_welcome(f: &mut Frame, area: Rect) {
+    let x_pad = area.width.saturating_sub(52) / 2;
+    let inner = Rect {
+        x: area.x + x_pad.min(area.width),
+        y: area.y,
+        width: area.width.saturating_sub(x_pad * 2),
+        height: area.height,
+    };
+    let lines = vec![
         Line::from(""),
-        Line::from(Span::raw("No transfers yet.")),
         Line::from(""),
         Line::from(Span::styled(
-            "Type \"/\" to open the command palette.",
-            Style::default().fg(MUTED),
+            "DROPWIRE",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
+        Line::from(""),
         Line::from(Span::styled(
-            "Type \"/send <path>\" to send a file or folder.",
+            "Send files straight to another computer.",
             Style::default().fg(MUTED),
         )),
+        Line::from(""),
         Line::from(Span::styled(
-            "Type \"/receive <ticket>\" to download a transfer.",
-            Style::default().fg(MUTED),
+            "/send <path>",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
+        Line::from(Span::raw("   send a file or folder")),
         Line::from(Span::styled(
-            "Press \"?\" for help.",
-            Style::default().fg(MUTED),
+            "/receive <ticket>",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
+        Line::from(Span::raw("   receive a transfer")),
+        Line::from(Span::styled(
+            "/quit",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw("   exit dropwire")),
+        Line::from(""),
+        Line::from(Span::styled(
+            '>'.to_string(),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw(" type a command")),
+        Line::from(""),
         Line::from(""),
     ];
-    let p = Paragraph::new(text)
-        .block(Block::default().borders(Borders::NONE))
-        .alignment(Alignment::Left);
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED)),
+        )
+        .alignment(Alignment::Center);
+    f.render_widget(p, inner);
+}
+
+fn render_ticket(f: &mut Frame, area: Rect, app: &App) {
+    let ticket = app.ticket.as_deref().unwrap_or("");
+    let secret = app.secret_hex.as_deref().unwrap_or("");
+
+    // Wrap the ticket across multiple lines so the full value is visible.
+    let wrap_width = (area.width as usize).saturating_sub(10);
+    let wrapped: Vec<String> = wrap_text(ticket, wrap_width);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "SEND CODE — give this to the receiver",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+    for w in &wrapped {
+        lines.push(Line::from(Span::styled(
+            format!("ticket: {w}"),
+            Style::default().fg(ACCENT),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("secret: {secret}"),
+        Style::default().fg(ACCENT),
+    )));
+    lines.push(Line::from(""));
+    let hint = if app.copy_notice.is_some() {
+        app.copy_notice
+            .as_ref()
+            .map(|(m, _)| m.as_str())
+            .unwrap_or("")
+    } else {
+        "Ctrl+Y: copy ticket   expires in ~1 hour   stops after this transfer"
+    };
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(MUTED))));
+
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
     f.render_widget(p, area);
 }
-fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![text.to_string()];
+    }
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = (start + width).min(bytes.len());
+        out.push(String::from_utf8_lossy(&bytes[start..end]).to_string());
+        start = end;
+    }
+    out
+}
+
+fn render_transfers(f: &mut Frame, area: Rect, app: &App) {
     let incoming: Vec<&Transfer> = app
         .transfers
         .iter()
         .filter(|t| matches!(t.direction, Direction::Incoming))
         .collect();
 
-    let has_incoming = !incoming.is_empty();
-    let has_code = app.ticket.is_some();
-
-    if !has_incoming && !has_code {
-        let p = Paragraph::new("No transfers.")
-            .style(Style::default().fg(MUTED))
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(p, area);
+    if incoming.is_empty() {
         return;
     }
 
-    let mut constraints: Vec<Constraint> = Vec::new();
-    if has_code {
-        constraints.push(Constraint::Length(6));
-    }
-    if has_incoming {
-        constraints.push(Constraint::Length(1)); // INCOMING label
-        constraints.push(Constraint::Length((incoming.len() * 4 + 2) as u16)); // transfers
-    }
-    constraints.push(Constraint::Min(0));
+    let card_h: u16 = 5;
+    let label = Paragraph::new("INCOMING")
+        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        .block(Block::default().borders(Borders::NONE));
     let chunks = Layout::default()
         .direction(LayoutDirection::Vertical)
-        .constraints(constraints)
+        .constraints(
+            std::iter::once(Constraint::Length(1))
+                .chain(std::iter::repeat_n(
+                    Constraint::Length(card_h),
+                    incoming.len(),
+                ))
+                .chain(std::iter::once(Constraint::Min(0)))
+                .collect::<Vec<_>>(),
+        )
         .split(area);
 
-    let code_slot: usize = if has_code { 1 } else { 0 };
-    if has_code {
-        render_code(f, chunks[0], app);
-    }
-    if has_incoming {
-        let label = Paragraph::new("INCOMING")
-            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(label, chunks[code_slot]);
-        let transfer_chunks = Layout::default()
-            .direction(LayoutDirection::Vertical)
-            .constraints(
-                incoming
-                    .iter()
-                    .map(|_| Constraint::Length(4))
-                    .collect::<Vec<_>>(),
-            )
-            .split(chunks[code_slot + 1]);
-        for (i, t) in incoming.iter().enumerate() {
-            render_transfer(f, transfer_chunks[i], t, app.selected_transfer == i);
-        }
+    f.render_widget(label, chunks[0]);
+    for (i, t) in incoming.iter().enumerate() {
+        render_transfer(f, chunks[i + 1], t, app.selected_transfer == i);
     }
 }
 
-/// Show the active outgoing send's ticket and secret so the sender can relay
-/// the code to a receiver (CLI or TUI). Cleared when the transfer completes.
-fn render_code(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let ticket = app.ticket.clone().unwrap_or_default();
-    let secret = app.secret_hex.clone().unwrap_or_default();
-    let text = vec![
-        Line::from(Span::styled(
-            "SEND CODE — give this to the receiver",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            format!("ticket: {ticket}"),
-            Style::default().fg(ACCENT),
-        )),
-        Line::from(Span::styled(
-            format!("secret: {secret}"),
-            Style::default().fg(ACCENT),
-        )),
-        Line::from(Span::styled(
-            "expires in ~1 hour · the sender stops after this transfer",
-            Style::default().fg(MUTED),
-        )),
-    ];
-    let p = Paragraph::new(text).block(Block::default().borders(Borders::NONE));
-    f.render_widget(p, area);
-}
-
-fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, selected: bool) {
+fn render_transfer(f: &mut Frame, area: Rect, transfer: &Transfer, selected: bool) {
     let direction_char = match transfer.direction {
         Direction::Incoming => "↓",
     };
     let link_str = match transfer.link_type {
-        LinkType::Direct => "[DIRECT]",
-        LinkType::Relay => "[RELAY]",
+        LinkType::Direct => "direct",
+        LinkType::Relay => "relay",
     };
 
     let (total, done): (u64, u64) = transfer
@@ -945,7 +1163,11 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
         .iter()
         .fold((0, 0), |(t, d), f| (t + f.size, d + f.transferred));
 
-    let pct = done.saturating_mul(100).saturating_div(total);
+    let pct = if total > 0 {
+        done.saturating_mul(100).saturating_div(total)
+    } else {
+        0
+    };
 
     let status_style = match transfer.status {
         Status::Complete => Style::default().fg(STATUS_GREEN),
@@ -985,27 +1207,13 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    if inner.height < 4 {
+    if inner.height < 3 {
         return;
     }
 
-    let progress_width = min(20, inner.width.saturating_sub(40) as usize);
-    let progress = if total > 0 {
-        let filled = (pct * progress_width as u64) / 100;
-        let empty = progress_width.saturating_sub(filled as usize);
-        format!(
-            "[{}{}] {:>3}%",
-            "█".repeat(filled as usize),
-            " ".repeat(empty),
-            pct
-        )
-    } else {
-        "[          ]   0%".to_string()
-    };
-
     let line1 = format!(
-        "{} {}  {}  {}  {}  {}",
-        direction_char, name, link_str, progress, speed_str, size_str
+        "{} {}  [{}]  {:>3}%  {}  {}",
+        direction_char, name, link_str, pct, speed_str, size_str
     );
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(line1, status_style))),
@@ -1017,20 +1225,28 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
         },
     );
 
-    if inner.height >= 2
-        && let Some(file) = primary
-    {
-        let remaining = file.size.saturating_sub(file.transferred);
-        let eta_secs = remaining.saturating_div(speed);
+    if inner.height >= 2 {
+        let remaining = primary
+            .map(|f| f.size.saturating_sub(f.transferred))
+            .unwrap_or(0);
+        let eta_secs = if speed > 0 {
+            remaining.saturating_div(speed)
+        } else {
+            0
+        };
+        let eta = if eta_secs > 0 {
+            format!("{eta_secs}s left")
+        } else {
+            "-".to_string()
+        };
+        let transferred = primary
+            .map(|f| human(f.transferred))
+            .unwrap_or_else(|| "-".to_string());
         let line2 = format!(
-            "   {}/{}   {} left   {}",
-            human(file.transferred),
-            human(file.size),
-            if eta_secs > 0 {
-                format!("{eta_secs}s")
-            } else {
-                "-".to_string()
-            },
+            "   {}/{}   {}   {}",
+            transferred,
+            size_str,
+            eta,
             match transfer.status {
                 Status::Waiting => "waiting for accept…",
                 Status::Complete => "complete",
@@ -1082,7 +1298,7 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
     }
 }
 
-fn render_error(f: &mut ratatui::Frame, area: Rect, app: &App) {
+fn render_error(f: &mut Frame, area: Rect, app: &App) {
     let message = app.error.as_deref().unwrap_or("unknown error");
     let lines = vec![
         Line::from(""),
@@ -1106,62 +1322,29 @@ fn render_error(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(p, area);
 }
 
-fn render_status(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let msg = app.status_message.as_deref().unwrap_or("");
-    let p = Paragraph::new(Span::styled(msg, Style::default().fg(MUTED)))
-        .block(Block::default().borders(Borders::NONE));
-    f.render_widget(p, area);
-}
-
-fn render_command(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    if app.show_popup {
-        let popup_height = min(8, area.height.saturating_sub(1));
-        let popup_area = Rect {
-            x: area.x,
-            y: area.y.saturating_sub(popup_height),
-            width: area.width,
-            height: popup_height,
-        };
-        let input_area = Rect {
-            x: area.x,
-            y: area.y + popup_height,
-            width: area.width,
-            height: area.height.saturating_sub(popup_height),
-        };
-        render_command_popup(f, popup_area, app);
-        render_command_input(f, input_area, app, true);
-    } else {
-        render_command_input(f, area, app, false);
+fn render_command_popup(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    filtered: &[(&'static str, &'static str)],
+) {
+    if area.height == 0 {
+        return;
     }
-}
-
-fn render_command_popup(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let commands = [
-        ("/send <path>", "send a file or folder"),
-        ("/receive <ticket>", "download a transfer"),
-        ("/help", "show this help"),
-        ("/quit", "exit dropwire"),
-    ];
-
-    let items: Vec<ListItem> = commands
+    let items: Vec<ListItem> = filtered
         .iter()
-        .map(|(cmd, desc)| {
-            let matches = app.popup_filter.is_empty()
-                || cmd
-                    .to_lowercase()
-                    .contains(&app.popup_filter.to_lowercase())
-                || desc
-                    .to_lowercase()
-                    .contains(&app.popup_filter.to_lowercase());
-            if matches {
-                ListItem::new(Line::from(vec![
-                    Span::styled(*cmd, Style::default().fg(ACCENT)),
-                    Span::raw("  "),
-                    Span::styled(*desc, Style::default().fg(MUTED)),
-                ]))
+        .enumerate()
+        .map(|(i, (cmd, desc))| {
+            let style = if i == app.palette_sel {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
             } else {
-                ListItem::new(Line::from(""))
-            }
+                Style::default()
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(*cmd, style),
+                Span::raw("  "),
+                Span::styled(*desc, Style::default().fg(MUTED)),
+            ]))
         })
         .collect();
 
@@ -1172,35 +1355,50 @@ fn render_command_popup(f: &mut ratatui::Frame, area: Rect, app: &App) {
     f.render_widget(list, area);
 }
 
-fn render_command_input(f: &mut ratatui::Frame, area: Rect, app: &App, in_popup: bool) {
-    let prompt = if app.asking_secret {
-        "secret: "
+fn render_status(f: &mut Frame, area: Rect, app: &App) {
+    let msg = if let Some((m, _)) = &app.copy_notice {
+        m.as_str()
+    } else if !app.status.is_empty() {
+        app.status.as_str()
     } else {
-        "COMMAND: "
+        ""
     };
-    let display = if app.asking_secret {
-        "•".repeat(app.secret_input.len())
+    let p = Paragraph::new(Span::styled(msg, Style::default().fg(MUTED)))
+        .block(Block::default().borders(Borders::NONE));
+    f.render_widget(p, area);
+}
+
+fn render_input(f: &mut Frame, area: Rect, app: &App) {
+    let (prompt, display, hint): (String, String, String) = if app.asking_secret {
+        (
+            "secret: ".to_string(),
+            "•".repeat(app.secret_input.len()),
+            "Enter: submit   Esc: cancel".to_string(),
+        )
+    } else if app.mode == Mode::Command {
+        (
+            "> ".to_string(),
+            app.command.clone(),
+            "↑↓: navigate   Tab: run   Enter: run   Esc: close".to_string(),
+        )
     } else {
-        app.command.as_str().to_string()
+        (
+            "> ".to_string(),
+            app.command.clone(),
+            "/: palette   q: quit   ?: help".to_string(),
+        )
     };
 
     let line = format!("{prompt}{display}");
     let input =
         Paragraph::new(Line::from(Span::raw(line))).block(Block::default().borders(Borders::ALL));
 
-    let hint = if app.asking_secret {
-        "Enter: submit   Esc: cancel"
-    } else if in_popup {
-        "Tab: complete   Enter: run   Esc: close"
-    } else {
-        "/: palette   q: quit   ?: help"
-    };
-
+    let hint_w = hint.len() + 2;
     let chunks = Layout::default()
         .direction(LayoutDirection::Horizontal)
         .constraints([
             Constraint::Min(0),
-            Constraint::Length(hint.len() as u16 + 2),
+            Constraint::Length(hint_w.min(area.width as usize) as u16),
         ])
         .split(area);
 
@@ -1209,4 +1407,122 @@ fn render_command_input(f: &mut ratatui::Frame, area: Rect, app: &App, in_popup:
         Paragraph::new(Span::styled(hint, Style::default().fg(MUTED))),
         chunks[1],
     );
+}
+
+// --- messages between TUI loop and background network task ---
+
+enum NetEvent {
+    TicketReady {
+        ticket: String,
+        secret_hex: String,
+    },
+    IncomingConnection {
+        id: u64,
+        files: Vec<Entry>,
+        link_type: LinkType,
+        accept_tx: mpsc::UnboundedSender<bool>,
+    },
+    TransferComplete {
+        id: u64,
+    },
+    TransferFailed {
+        id: u64,
+        error: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventState;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn release(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: mods,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn run_handle_key(key: KeyEvent, app: &mut App, tx: &mpsc::UnboundedSender<NetEvent>) -> bool {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(handle_key(key, app, tx)).unwrap()
+    }
+
+    #[test]
+    fn release_events_are_ignored() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // A release should not open the palette or change state.
+        assert!(!run_handle_key(
+            release(KeyCode::Char('/'), KeyModifiers::NONE),
+            &mut app,
+            &tx
+        ));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.command.is_empty());
+    }
+
+    #[test]
+    fn slash_opens_palette_with_leading_slash() {
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(!run_handle_key(
+            press(KeyCode::Char('/'), KeyModifiers::NONE),
+            &mut app,
+            &tx
+        ));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.command, "/");
+    }
+
+    #[test]
+    fn palette_shows_all_commands_at_80x24() {
+        let mut app = App::new();
+        app.mode = Mode::Command;
+        app.command = "/".to_string();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_ui(f, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        for (cmd, _) in PALETTE_COMMANDS {
+            assert!(content.contains(cmd), "palette should show {cmd} at 80x24");
+        }
+    }
+
+    #[test]
+    fn palette_filters_on_first_word() {
+        let mut app = App::new();
+        app.mode = Mode::Command;
+        app.command = "/se".to_string();
+        let filtered = filtered_commands(&app);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, "/send <path>");
+    }
+
+    #[test]
+    fn command_with_slash_is_recognized() {
+        let mut app = App::new();
+        app.command = "/help".to_string();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt
+            .block_on(execute_command(app.command.clone(), &mut app, tx))
+            .unwrap();
+        assert!(!result);
+        assert!(app.status.contains("/send"));
+    }
 }
