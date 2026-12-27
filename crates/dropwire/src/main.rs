@@ -10,11 +10,12 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use tokio::{fs, io::AsyncWriteExt, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 // Low-level sender primitives from the library (the binary is a separate crate).
 use dropwire::{
     human, open_files, read_file_data, read_manifest_header, write_file_data, write_manifest_header,
 };
+use dropwire_core::{CollectResult, IgnoreRules, collect_files};
 
 const ALPN: &[u8] = b"dropwire/1";
 /// Exit codes (documented for scripting/CI).
@@ -45,6 +46,12 @@ enum Command {
         /// One or more files/folders to send (folders are sent recursively)
         #[arg(num_args = 1..)]
         files: Vec<PathBuf>,
+        /// Don't respect .gitignore / .dropwireignore.
+        #[arg(long)]
+        no_ignore: bool,
+        /// Include hidden files/dirs (those starting with `.`).
+        #[arg(long)]
+        include_hidden: bool,
     },
     /// Download the files behind a code
     Receive {
@@ -76,7 +83,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let json = cli.json;
     let res = match cli.command {
-        Command::Send { files } => send(files, json).await,
+        Command::Send {
+            files,
+            no_ignore,
+            include_hidden,
+        } => send(files, json, no_ignore, include_hidden).await,
         Command::Receive {
             ticket,
             dir,
@@ -124,7 +135,12 @@ async fn build_endpoint() -> Result<Endpoint> {
     Ok(builder.bind().await?)
 }
 
-async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
+async fn send(
+    files: Vec<PathBuf>,
+    json: bool,
+    no_ignore: bool,
+    include_hidden: bool,
+) -> Result<()> {
     let pipe = files.len() == 1 && files[0] == PathBuf::from("-");
     if !pipe {
         for f in &files {
@@ -142,8 +158,11 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
     let ticket = EndpointTicket::new(endpoint.addr());
     let secret_hex = hex::encode(secret);
 
-    // Build the file list for JSON output.
+    // Collect all files to send, applying ignore rules for directories.
+    let root = std::env::current_dir()?;
+    let rules = IgnoreRules::load(&root, no_ignore)?;
     let mut collected: Vec<(PathBuf, String)> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     for f in &files {
         if f.is_file() {
             let name = f
@@ -153,9 +172,21 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
                 .to_string();
             collected.push((f.clone(), name));
         } else if f.is_dir() {
-            dropwire_core::collect_files(f, f, &mut collected).await?;
+            let CollectResult { sent, skipped: s } =
+                collect_files(f, f, Some(&rules), include_hidden).await?;
+            collected.extend(sent);
+            skipped.extend(s);
         }
     }
+
+    // Report skipped files to stderr (human mode only).
+    if !json && !skipped.is_empty() {
+        eprintln!("skipped (ignored/hidden):");
+        for name in &skipped {
+            eprintln!("  {name}");
+        }
+    }
+
     let total: u64 = collected
         .iter()
         .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
@@ -199,9 +230,9 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
                     Some(incoming) => {
                         let done_tx = done_tx.clone();
                         let secret = secret;
-                        let files = files.clone();
+                        let entries = collected.clone();
                         tokio::spawn(async move {
-                            match serve(incoming, &secret, &files, started_at, pipe).await {
+                            match serve(incoming, &secret, entries, started_at, pipe).await {
                                 Ok(ok) => { let _ = done_tx.send(ok); }
                                 Err(e) => eprintln!("transfer failed: {e:#}"),
                             }
@@ -238,7 +269,7 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
 async fn serve(
     incoming: Incoming,
     secret: &[u8; 16],
-    files: &[PathBuf],
+    entries: Vec<(PathBuf, String)>,
     started_at: Instant,
     pipe: bool,
 ) -> Result<bool> {
@@ -266,25 +297,14 @@ async fn serve(
         dropwire_core::send_stream(&mut tokio::io::stdin(), &mut tx).await?;
         tx.finish()?;
         let mut ack = [0u8; 2];
-        let confirmed = match timeout(Duration::from_secs(5), rx.read_exact(&mut ack)).await {
-            Ok(Ok(())) if ack == *b"ok" => true,
-            _ => false,
-        };
+        let confirmed = matches!(
+            timeout(Duration::from_secs(5), rx.read_exact(&mut ack)).await,
+            Ok(Ok(())) if ack == *b"ok"
+        );
         let _ = timeout(Duration::from_secs(5), conn.closed()).await;
         return Ok(confirmed);
     }
 
-    let mut entries: Vec<(PathBuf, String)> = Vec::new();
-    for f in files {
-        let meta = fs::metadata(f).await?;
-        ensure!(meta.is_file(), "{} is not a file", f.display());
-        let name = f
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("file needs a readable name")?
-            .to_string();
-        entries.push((f.clone(), name));
-    }
     let mut opened = open_files(&entries).await?;
     write_manifest_header(&opened, &mut tx).await?;
     tx.flush().await?;

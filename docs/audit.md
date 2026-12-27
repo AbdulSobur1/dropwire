@@ -183,7 +183,7 @@ no offline mode.
 
 ## Dependency notes
 
-Direct dependencies: `anyhow`, `blake3`, `clap`, `getrandom`, `hex`, `iroh`, `iroh-tickets`,
+Direct dependencies: `anyhow`, `blake3`, `clap`, `getrandom`, `hex`, `ignore`, `iroh`, `iroh-tickets`,
 `tokio`.
 
 - `iroh = "1.7.0"`: provides QUIC, NAT traversal, relay fallback. Well-maintained by n0.
@@ -193,6 +193,7 @@ Direct dependencies: `anyhow`, `blake3`, `clap`, `getrandom`, `hex`, `iroh`, `ir
 - `tokio = "1.55.0"`: async runtime. Standard.
 - `clap = "4.6.10"`: CLI parsing. Standard.
 - `getrandom = "0.4.4"`: CSPRNG. Standard.
+- `ignore = "0.4"`: `.gitignore`/`.dropwireignore` parsing for folder sending. Well-maintained; small audit surface.
 
 No `unsafe` found. No `unwrap`/`expect` on network/disk/user input in `src/lib.rs`. `main.rs`
 uses `expect`-free error handling via `anyhow`.
@@ -241,6 +242,7 @@ short codes) deferred to 1.1 (D-101).
 | M2c | No accept-before-write | Receiver prints names + total size and prompts before any write (`main.rs`) |
 | M2d | Foreign `.part` clobbered | `DWPR` marker; refuse to replace a `.part` dropwire did not create (`lib.rs`) |
 | M2e | Codes never expire | Default 1-hour `CODE_EXPIRY`; address visibility documented (`main.rs`) |
+| M2f | Folder ignore rules | `.gitignore`/`.dropwireignore` respected; `.git`/`.env` always excluded; hidden files skipped by default; `--include-hidden` / `--no-ignore` flags; skipped files listed on stderr (`crates/dropwire-core/src/lib.rs`, `crates/dropwire/src/main.rs`) |
 
 Still open for 1.0: M2 (rendezvous + PAKE, D-101). 1.0 is NOT ready while M2 is open.
 

@@ -177,3 +177,13 @@ On metered connections, a confirmation prompt is required before starting.
     (or begin/commit around the pipe).
 
 Exit codes: 0 success, 1 transfer/I/O error, 2 usage error, 3 declined, 4 size limit.
+
+## 11. Folder sending and ignore rules
+
+- `dropwire send <folder>` walks the folder recursively and sends every file.
+- `.gitignore` and `.dropwireignore` in the folder root are respected by default.
+- `.git` and `.env` are always excluded, even without ignore files.
+- Hidden files/dirs (names starting with `.`) are skipped by default; use `--include-hidden`
+  to include them (receiver must approve).
+- `--no-ignore` disables all ignore rules (except `.git`/`.env`).
+- Skipped files are listed on stderr so the sender knows what was omitted.
