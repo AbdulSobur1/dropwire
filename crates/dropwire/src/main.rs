@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use iroh::{
-    Endpoint, RelayMap, RelayMode, RelayUrl,
-    endpoint::{Incoming, presets},
+    Endpoint, RelayMode, RelayMap, RelayUrl,
+    endpoint::{Incoming, IncomingAddr, presets},
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
@@ -147,6 +147,11 @@ async fn serve(
     if started_at.elapsed() > CODE_EXPIRY {
         return Err(anyhow::anyhow!("code expired"));
     }
+    let link = match incoming.remote_addr() {
+        IncomingAddr::Ip(_) => "direct",
+        IncomingAddr::Relay { .. } => "relayed",
+        _ => "unknown",
+    };
     let (conn, mut tx, mut rx) = timeout(PATIENCE, async {
         let conn = incoming.await?;
         let (tx, mut rx) = conn.accept_bi().await?;
@@ -156,6 +161,7 @@ async fn serve(
         anyhow::Ok((conn, tx, rx))
     })
     .await??;
+    eprintln!("connection: {}", link);
 
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
     for f in files {
@@ -206,6 +212,34 @@ async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
     )
     .await
     .context("could not reach the sender")??;
+    let link = {
+        let mut found = None;
+        for _ in 0..10 {
+            let paths = conn.paths();
+            if !paths.is_empty() {
+                let mut relayed = false;
+                let mut direct = false;
+                for p in paths.iter() {
+                    match p.remote_addr() {
+                        iroh::TransportAddr::Relay(_) => relayed = true,
+                        iroh::TransportAddr::Ip(_) => direct = true,
+                        _ => {}
+                    }
+                }
+                found = Some(if relayed && !direct { "relayed" } else { "direct" });
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        found.unwrap_or_else(|| {
+            if ticket.endpoint_addr().relay_urls().next().is_some() {
+                "relayed"
+            } else {
+                "direct"
+            }
+        })
+    };
+    eprintln!("connection: {}", link);
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&secret).await?;
     tx.flush().await?;
