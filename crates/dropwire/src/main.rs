@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use iroh::{
-    Endpoint, RelayMode, RelayMap, RelayUrl,
+    Endpoint, RelayMap, RelayMode, RelayUrl,
     endpoint::{Incoming, IncomingAddr, presets},
 };
 use iroh_tickets::endpoint::EndpointTicket;
@@ -27,7 +27,9 @@ const CODE_EXPIRY: Duration = Duration::from_hours(1);
 
 #[derive(Parser)]
 #[command(version, about = "Send a file straight to another computer")]
-#[command(after_help = "Exit codes:\n  0  success\n  1  transfer or I/O error\n  2  usage error (bad arguments)\n  3  transfer declined by receiver\n  4  offered size exceeds --max-size limit\n\nProgress is printed to stderr; with --json a single JSON object is printed to stdout.")]
+#[command(
+    after_help = "Exit codes:\n  0  success\n  1  transfer or I/O error\n  2  usage error (bad arguments)\n  3  transfer declined by receiver\n  4  offered size exceeds --max-size limit\n\nProgress is printed to stderr; with --json a single JSON object is printed to stdout."
+)]
 struct Cli {
     /// Emit machine-readable JSON on stdout instead of human text.
     #[arg(long, global = true)]
@@ -144,7 +146,11 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
     let mut collected: Vec<(PathBuf, String)> = Vec::new();
     for f in &files {
         if f.is_file() {
-            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let name = f
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
             collected.push((f.clone(), name));
         } else if f.is_dir() {
             dropwire_core::collect_files(f, f, &mut collected).await?;
@@ -160,11 +166,7 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
             .iter()
             .map(|(p, name)| {
                 let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                format!(
-                    "{{\"name\":\"{}\",\"size\":{}}}",
-                    json_escape(name),
-                    size
-                )
+                format!("{{\"name\":\"{}\",\"size\":{}}}", json_escape(name), size)
             })
             .collect();
         println!(
@@ -344,7 +346,11 @@ async fn receive(
                         _ => {}
                     }
                 }
-                found = Some(if relayed && !direct { "relayed" } else { "direct" });
+                found = Some(if relayed && !direct {
+                    "relayed"
+                } else {
+                    "direct"
+                });
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -382,7 +388,9 @@ async fn receive(
     // Inspect names + total size before anything is written (req 3).
     let entries = read_manifest_header(&mut rx).await?;
     let total: u64 = entries.iter().map(|e| e.size).sum();
-if let Some(limit) = max_size && total > limit {
+    if let Some(limit) = max_size
+        && total > limit
+    {
         if json {
             eprintln!(
                 "{{\"error\":\"offered size {} exceeds --max-size {}\"}}",
@@ -409,11 +417,7 @@ if let Some(limit) = max_size && total > limit {
     }
 
     let auto = yes || std::env::var("DROPWIRE_AUTO_ACCEPT").ok().as_deref() == Some("1");
-    let accepted = if auto {
-        true
-    } else {
-        prompt_accept().await?
-    };
+    let accepted = if auto { true } else { prompt_accept().await? };
     tx.write_all(&[if accepted { b'Y' } else { b'N' }]).await?;
     tx.flush().await?;
     if !accepted {
@@ -425,8 +429,15 @@ if let Some(limit) = max_size && total > limit {
 
     let saved = read_file_data(&mut rx, &entries, &dir).await?;
     if json {
-        let saved_json: Vec<String> = saved.iter().map(|p| format!("\"{}\"", json_escape(&p.display().to_string()))).collect();
-        println!("{{\"saved\":[{}],\"total\":{}}}", saved_json.join(","), total);
+        let saved_json: Vec<String> = saved
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(&p.display().to_string())))
+            .collect();
+        println!(
+            "{{\"saved\":[{}],\"total\":{}}}",
+            saved_json.join(","),
+            total
+        );
     } else {
         for p in &saved {
             println!("saved {}", p.display());
@@ -451,7 +462,8 @@ fn json_escape(s: &str) -> String {
 
 fn read_secret(secret_env: Option<&str>, secret_file: Option<&std::path::Path>) -> Result<String> {
     if let Some(var) = secret_env {
-        return std::env::var(var).map_err(|_| anyhow::anyhow!("environment variable {} is not set", var));
+        return std::env::var(var)
+            .map_err(|_| anyhow::anyhow!("environment variable {} is not set", var));
     }
     if let Some(path) = secret_file {
         return std::fs::read_to_string(path)
@@ -459,7 +471,8 @@ fn read_secret(secret_env: Option<&str>, secret_file: Option<&std::path::Path>) 
             .map_err(|e| anyhow::anyhow!("cannot read secret file {}: {}", path.display(), e));
     }
     if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("Enter the secret shared by the sender: ").context("failed to read secret")
+        rpassword::prompt_password("Enter the secret shared by the sender: ")
+            .context("failed to read secret")
     } else {
         let mut line = String::new();
         std::io::stdin()
