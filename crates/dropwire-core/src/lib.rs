@@ -104,7 +104,7 @@ where
 }
 
 /// Iteratively collect every file under `dir`, relative to `root`, using `/`.
-async fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
+pub async fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut rd = fs::read_dir(&dir).await?;
