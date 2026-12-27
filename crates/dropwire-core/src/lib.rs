@@ -14,6 +14,7 @@
 //! and total size and accept before anything is written to disk.
 
 use anyhow::{Context, Result, ensure};
+use ignore::gitignore::Gitignore;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -73,11 +74,15 @@ where
     P: AsRef<Path>,
 {
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let rules = IgnoreRules::load(&root, false).ok();
     for p in paths {
         let p = p.as_ref();
         let meta = fs::metadata(p).await?;
         if meta.is_dir() {
-            collect_files(p, p, &mut entries).await?;
+            let CollectResult { sent, skipped: _ } =
+                collect_files(p, p, rules.as_ref(), false).await?;
+            entries.extend(sent);
         } else if meta.is_file() {
             let name = p
                 .file_name()
@@ -103,13 +108,115 @@ where
     Ok(())
 }
 
+/// Always excluded unless --no-ignore is set.
+const ALWAYS_EXCLUDED: &[&str] = &[".git", ".env"];
+
+/// A file or directory name is "hidden" if it starts with a dot.
+fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Rules for deciding which files to include/exclude when sending a folder.
+pub struct IgnoreRules {
+    gitignore: Option<ignore::gitignore::Gitignore>,
+    dropwireignore: Option<ignore::gitignore::Gitignore>,
+    no_ignore: bool,
+}
+
+impl IgnoreRules {
+    /// Load ignore rules from `.gitignore` and `.dropwireignore` in `root`.
+    pub fn load(root: &Path, no_ignore: bool) -> Result<Self> {
+        if no_ignore {
+            return Ok(IgnoreRules {
+                gitignore: None,
+                dropwireignore: None,
+                no_ignore: true,
+            });
+        }
+
+        let mut gitignore: Option<ignore::gitignore::Gitignore> = None;
+        let mut dropwireignore: Option<ignore::gitignore::Gitignore> = None;
+
+        let gi_path = root.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, err) = Gitignore::new(&gi_path);
+            if let Some(e) = err {
+                anyhow::bail!("failed to parse .gitignore: {e}");
+            }
+            gitignore = Some(gi);
+        }
+
+        let dw_path = root.join(".dropwireignore");
+        if dw_path.is_file() {
+            let (dw, err) = Gitignore::new(&dw_path);
+            if let Some(e) = err {
+                anyhow::bail!("failed to parse .dropwireignore: {e}");
+            }
+            dropwireignore = Some(dw);
+        }
+
+        Ok(IgnoreRules {
+            gitignore,
+            dropwireignore,
+            no_ignore: false,
+        })
+    }
+
+    /// Returns `true` if `path` (relative to `root`) should be ignored.
+    pub fn is_ignored(&self, path: &Path, root: &Path) -> bool {
+        if self.no_ignore {
+            return false;
+        }
+
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel_str = rel.to_string_lossy();
+
+        // Always-excluded names.
+        if let Some(first) = rel_str.split('/').next()
+            && ALWAYS_EXCLUDED.contains(&first)
+        {
+            return true;
+        }
+
+        // Check .gitignore.
+        if let Some(g) = &self.gitignore
+            && matches!(g.matched(path, false), ignore::Match::Ignore(_))
+        {
+            return true;
+        }
+
+        // Check .dropwireignore.
+        if let Some(d) = &self.dropwireignore
+            && matches!(d.matched(path, false), ignore::Match::Ignore(_))
+        {
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Result of collecting files for sending.
+pub struct CollectResult {
+    /// Files that will be sent (absolute path, relative name).
+    pub sent: Vec<(PathBuf, String)>,
+    /// Relative names of files that were skipped.
+    pub skipped: Vec<String>,
+}
+
 /// Iteratively collect every file under `dir`, relative to `root`, using `/`.
+/// Applies ignore rules (`.gitignore`, `.dropwireignore`) and hidden-file
+/// filtering unless `include_hidden` is set.
 pub async fn collect_files(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(PathBuf, String)>,
-) -> Result<()> {
+    rules: Option<&IgnoreRules>,
+    include_hidden: bool,
+) -> Result<CollectResult> {
+    let mut sent = Vec::new();
+    let mut skipped = Vec::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+
     while let Some(dir) = stack.pop() {
         let mut rd = fs::read_dir(&dir).await?;
         let mut items = Vec::new();
@@ -120,20 +227,58 @@ pub async fn collect_files(
         for item in items {
             let ft = item.file_type().await?;
             let path = item.path();
+            let file_name = match path.file_name() {
+                Some(n) => n.to_string_lossy().to_string(),
+                None => continue,
+            };
+
+            // Skip hidden files/dirs unless --include-hidden.
+            if !include_hidden && is_hidden_name(&file_name) {
+                skipped.push(
+                    path.strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_string(),
+                );
+                continue;
+            }
+
             if ft.is_dir() {
+                // Skip ignored directories (don't recurse into them).
+                if let Some(r) = rules
+                    && r.is_ignored(&path, root)
+                {
+                    skipped.push(
+                        path.strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                    continue;
+                }
                 stack.push(path);
             } else if ft.is_file() {
                 let rel = path.strip_prefix(root).unwrap_or(&path);
                 let name = rel.to_string_lossy().replace('\\', "/");
+
                 ensure!(
                     safe_relative_path(&name),
                     "refusing to send unsafe path: {name}"
                 );
-                out.push((path, name));
+
+                // Skip ignored files.
+                if let Some(r) = rules && r.is_ignored(&path, root) {
+                    skipped.push(name.clone());
+                    continue;
+                }
+
+                sent.push((path, name));
             }
         }
     }
-    Ok(())
+
+    Ok(CollectResult { sent, skipped })
 }
 
 pub async fn open_files(entries: &[(PathBuf, String)]) -> Result<Vec<OpenFile>> {
