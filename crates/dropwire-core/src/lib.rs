@@ -104,7 +104,11 @@ where
 }
 
 /// Iteratively collect every file under `dir`, relative to `root`, using `/`.
-pub async fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
+pub async fn collect_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut rd = fs::read_dir(&dir).await?;
@@ -582,7 +586,10 @@ where
             .await
             .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
         let computed = blake3::hash(&chunk);
-        ensure!(computed.as_bytes() == &hash, "chunk hash mismatch (corrupt stream)");
+        ensure!(
+            computed.as_bytes() == &hash,
+            "chunk hash mismatch (corrupt stream)"
+        );
         timeout(STALL_TIMEOUT, out.write_all(&chunk))
             .await
             .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
@@ -630,7 +637,9 @@ mod tests {
         {
             let mut wire_file = tokio::fs::File::open(&wire_path).await.unwrap();
             let mut got_file = tokio::fs::File::create(&got_path).await.unwrap();
-            let err = receive_stream(&mut wire_file, &mut got_file).await.unwrap_err();
+            let err = receive_stream(&mut wire_file, &mut got_file)
+                .await
+                .unwrap_err();
             let msg = err.to_string();
             assert!(
                 msg.contains("hash mismatch") || msg.contains("stalled"),
@@ -644,7 +653,9 @@ mod tests {
         {
             let mut wire_file = tokio::fs::File::open(&wire_path).await.unwrap();
             let mut got_file = tokio::fs::File::create(&got_path).await.unwrap();
-            let err = receive_stream(&mut wire_file, &mut got_file).await.unwrap_err();
+            let err = receive_stream(&mut wire_file, &mut got_file)
+                .await
+                .unwrap_err();
             assert!(!err.to_string().is_empty(), "truncated stream must error");
         }
 

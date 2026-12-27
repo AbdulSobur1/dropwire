@@ -63,6 +63,26 @@ fn parse_ticket_secret(dir: &Path) -> Option<(String, String)> {
     }
 }
 
+/// Parse `--json` sender output: a single line `{"ticket":"...","secret":"...",...}`.
+fn parse_ticket_secret_json(dir: &Path) -> Option<(String, String)> {
+    let line = fs::read_to_string(dir.join("sender.out")).ok()?;
+    let line = line.lines().find(|l| l.trim().starts_with('{'))?;
+    let between = |s: &str, key: &str| -> Option<String> {
+        let marker = format!("\"{key}\":\"");
+        let start = s.find(&marker)?;
+        let start = start + marker.len();
+        let end = s[start..].find('"')?;
+        Some(s[start..start + end].to_string())
+    };
+    let ticket = between(line, "ticket")?;
+    let secret = between(line, "secret")?;
+    if ticket.is_empty() || secret.is_empty() {
+        None
+    } else {
+        Some((ticket, secret))
+    }
+}
+
 /// Wait for a child to exit, with a timeout. Returns its exit code (or None on timeout).
 fn wait_child(child: &mut Child, timeout: Duration) -> Option<i32> {
     let deadline = Instant::now() + timeout;
@@ -152,13 +172,29 @@ fn wrong_secret_then_correct_succeeds() {
     let got = fs::read(out2.join("file.bin")).unwrap();
     assert_eq!(got, data, "received bytes must match");
 
+    // Wait for sender to exit naturally so its stdout buffer is flushed.
+    let mut sender_done = false;
+    for _ in 0..100 {
+        match sender.try_wait() {
+            Ok(Some(_)) => {
+                sender_done = true;
+                break;
+            }
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    if !sender_done {
+        let _ = sender.kill();
+    }
+    let _ = sender.wait();
     let sender_out = fs::read_to_string(dir.join("sender.out")).unwrap_or_default();
     assert!(
         sender_out.contains("sent"),
-        "sender must report 'sent' on success"
+        "sender must report 'sent' on success: {sender_out}"
     );
-    let _ = sender.kill();
-    let _ = sender.wait();
 }
 
 #[test]
@@ -206,8 +242,12 @@ fn start_sender_stdin(dir: &Path, stdin_file: &Path) -> Child {
         .arg("send")
         .arg("-")
         .stdin(Stdio::from(fs::File::open(stdin_file).unwrap()))
-        .stdout(Stdio::from(fs::File::create(dir.join("sender.out")).unwrap()))
-        .stderr(Stdio::from(fs::File::create(dir.join("sender.err")).unwrap()))
+        .stdout(Stdio::from(
+            fs::File::create(dir.join("sender.out")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(dir.join("sender.err")).unwrap(),
+        ))
         .spawn()
         .unwrap()
 }
@@ -248,7 +288,8 @@ fn stream_pipe_matches_input() {
 
     let mut sender = start_sender_stdin(&dir, &input);
     assert!(
-        wait_for(Duration::from_secs(30), || parse_ticket_secret(&dir).is_some()),
+        wait_for(Duration::from_secs(30), || parse_ticket_secret(&dir)
+            .is_some()),
         "sender did not print ticket/secret"
     );
     let (ticket, secret) = parse_ticket_secret(&dir).unwrap();
@@ -260,12 +301,174 @@ fn stream_pipe_matches_input() {
     assert_eq!(code, 0, "pipe receiver should succeed");
     assert_eq!(got, data, "pipe output must match input exactly");
 
+    // Wait for sender to exit naturally so its stdout buffer is flushed.
+    let mut sender_done = false;
+    for _ in 0..100 {
+        match sender.try_wait() {
+            Ok(Some(_)) => {
+                sender_done = true;
+                break;
+            }
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    if !sender_done {
+        let _ = sender.kill();
+    }
+    let _ = sender.wait();
     let sender_out = fs::read_to_string(dir.join("sender.out")).unwrap_or_default();
     assert!(
         sender_out.contains("sent") || sender_out.contains("\"status\":\"received\""),
         "sender should report completion: {sender_out}"
     );
+}
 
+/// Sender closes mid-stream: receiver must exit non-zero (corrupt/truncated
+/// stream is not silently accepted).
+#[test]
+fn stream_sender_close_mid_stream_errors() {
+    if std::env::var("DROPWIRE_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = tmpdir("mid-close");
+    let input = dir.join("input.bin");
+    // 20 MB: should still be streaming after a 1 s sleep on localhost.
+    let data: Vec<u8> = (0..20_000_000).map(|i| (i % 251) as u8).collect();
+    fs::write(&input, &data).unwrap();
+
+    let mut sender = Command::new(bin())
+        .arg("send")
+        .arg("-")
+        .stdin(Stdio::from(fs::File::open(&input).unwrap()))
+        .stdout(Stdio::from(
+            fs::File::create(dir.join("sender.out")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(dir.join("sender.err")).unwrap(),
+        ))
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for(Duration::from_secs(30), || parse_ticket_secret(&dir)
+            .is_some()),
+        "sender did not print ticket/secret"
+    );
+    let (ticket, secret) = parse_ticket_secret(&dir).unwrap();
+
+    let secret_file = dir.join("secret.txt");
+    fs::write(&secret_file, format!("{}\n", secret)).unwrap();
+    let out_file = dir.join("received.bin");
+
+    let mut receiver = Command::new(bin())
+        .arg("receive")
+        .arg(ticket)
+        .arg("--stdout")
+        .arg("--yes")
+        .arg("--secret-file")
+        .arg(&secret_file)
+        .stdout(Stdio::from(fs::File::create(&out_file).unwrap()))
+        .stderr(Stdio::from(fs::File::create(dir.join("recv.err")).unwrap()))
+        .spawn()
+        .unwrap();
+
+    // Kill sender mid-stream.
+    thread::sleep(Duration::from_secs(1));
     let _ = sender.kill();
     let _ = sender.wait();
+
+    let code = wait_child(&mut receiver, Duration::from_secs(30)).unwrap_or(-999);
+    assert_ne!(
+        code, 0,
+        "receiver should exit non-zero when sender closes mid-stream, got {code}"
+    );
+
+    let _ = receiver.wait();
+}
+
+/// Pipe mode with --json on both sides: valid single JSON objects on stdout/stderr.
+#[test]
+fn stream_pipe_json_mode() {
+    if std::env::var("DROPWIRE_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = tmpdir("pipe-json");
+    let input = dir.join("input.bin");
+    let data: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+    fs::write(&input, &data).unwrap();
+
+    let mut sender = Command::new(bin())
+        .arg("send")
+        .arg("-")
+        .arg("--json")
+        .stdin(Stdio::from(fs::File::open(&input).unwrap()))
+        .stdout(Stdio::from(
+            fs::File::create(dir.join("sender.out")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(dir.join("sender.err")).unwrap(),
+        ))
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for(Duration::from_secs(30), || parse_ticket_secret_json(&dir)
+            .is_some()),
+        "sender did not print ticket/secret"
+    );
+    let (ticket, secret) = parse_ticket_secret_json(&dir).unwrap();
+
+    let secret_file = dir.join("secret.txt");
+    fs::write(&secret_file, format!("{}\n", secret)).unwrap();
+    let out_file = dir.join("received.bin");
+
+    let mut receiver = Command::new(bin())
+        .arg("receive")
+        .arg(ticket)
+        .arg("--stdout")
+        .arg("--yes")
+        .arg("--json")
+        .arg("--secret-file")
+        .arg(&secret_file)
+        .stdout(Stdio::from(fs::File::create(&out_file).unwrap()))
+        .stderr(Stdio::from(fs::File::create(dir.join("recv.err")).unwrap()))
+        .spawn()
+        .unwrap();
+
+    let code = wait_child(&mut receiver, Duration::from_secs(30)).unwrap_or(-999);
+    assert_eq!(
+        code, 0,
+        "pipe receiver with --json should succeed, got {code}"
+    );
+
+    let got = fs::read(&out_file).unwrap_or_default();
+    assert_eq!(got, data, "pipe output must match input exactly");
+
+    // Wait for sender to exit naturally so its stdout buffer is flushed.
+    let mut sender_done = false;
+    for _ in 0..100 {
+        match sender.try_wait() {
+            Ok(Some(_)) => {
+                sender_done = true;
+                break;
+            }
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    if !sender_done {
+        let _ = sender.kill();
+    }
+    let _ = sender.wait();
+    let _ = receiver.wait();
+    let sender_out = fs::read_to_string(dir.join("sender.out")).unwrap_or_default();
+    assert!(
+        sender_out.contains("\"ticket\"") && sender_out.contains("\"secret\""),
+        "sender --json should emit ticket/secret JSON: {sender_out}"
+    );
 }
