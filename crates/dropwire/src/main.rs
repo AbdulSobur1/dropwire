@@ -17,6 +17,9 @@ use dropwire::{
 };
 
 const ALPN: &[u8] = b"dropwire/1";
+/// Exit codes (documented for scripting/CI).
+const EXIT_DECLINED: i32 = 3;
+const EXIT_SIZE_LIMIT: i32 = 4;
 /// How long to wait for the initial handshake to complete.
 const PATIENCE: Duration = Duration::from_secs(15);
 /// Codes (ticket + secret) expire after this duration (no rendezvous / PAKE yet).
@@ -24,7 +27,11 @@ const CODE_EXPIRY: Duration = Duration::from_hours(1);
 
 #[derive(Parser)]
 #[command(version, about = "Send a file straight to another computer")]
+#[command(after_help = "Exit codes:\n  0  success\n  1  transfer or I/O error\n  2  usage error (bad arguments)\n  3  transfer declined by receiver\n  4  offered size exceeds --max-size limit\n\nProgress is printed to stderr; with --json a single JSON object is printed to stdout.")]
 struct Cli {
+    /// Emit machine-readable JSON on stdout instead of human text.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -44,15 +51,55 @@ enum Command {
         /// Folder to save into
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Read the secret from this environment variable (hex, 16 bytes).
+        #[arg(long)]
+        secret_env: Option<String>,
+        /// Read the secret from this file (hex, 16 bytes).
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// Auto-accept the transfer without prompting.
+        #[arg(long)]
+        yes: bool,
+        /// Refuse transfers larger than this many bytes.
+        #[arg(long)]
+        max_size: Option<u64>,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Send { files } => send(files).await,
-        Command::Receive { ticket, dir } => receive(&ticket, dir).await,
+    let cli = Cli::parse();
+    let json = cli.json;
+    let res = match cli.command {
+        Command::Send { files } => send(files, json).await,
+        Command::Receive {
+            ticket,
+            dir,
+            secret_env,
+            secret_file,
+            yes,
+            max_size,
+        } => {
+            receive(
+                &ticket,
+                dir,
+                json,
+                secret_env.as_deref(),
+                secret_file.as_deref(),
+                yes,
+                max_size,
+            )
+            .await
+        }
+    };
+    if let Err(e) = &res {
+        if json {
+            eprintln!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()));
+        } else {
+            eprintln!("error: {e:#}");
+        }
     }
+    res
 }
 
 /// Binds an endpoint, honoring `DROPWIRE_RELAY` (a relay URL) if set (L3).
@@ -70,7 +117,7 @@ async fn build_endpoint() -> Result<Endpoint> {
     Ok(builder.bind().await?)
 }
 
-async fn send(files: Vec<PathBuf>) -> Result<()> {
+async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
     ensure!(!files.is_empty(), "no files given");
     for f in &files {
         ensure!(f.exists(), "{} does not exist", f.display());
@@ -84,11 +131,48 @@ async fn send(files: Vec<PathBuf>) -> Result<()> {
     getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
     let ticket = EndpointTicket::new(endpoint.addr());
     let secret_hex = hex::encode(secret);
-    println!(
-        "Share this ticket with the receiver:\n\n{ticket}\n\n\
-        Share this secret separately (never in a command argument):\n\n{secret_hex}\n\
-        The code expires in 1 hour.\n"
-    );
+
+    // Build the file list for JSON output.
+    let mut collected: Vec<(PathBuf, String)> = Vec::new();
+    for f in &files {
+        if f.is_file() {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            collected.push((f.clone(), name));
+        } else if f.is_dir() {
+            dropwire_core::collect_files(f, f, &mut collected).await?;
+        }
+    }
+    let total: u64 = collected
+        .iter()
+        .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+
+    if json {
+        let files_json: Vec<String> = collected
+            .iter()
+            .map(|(p, name)| {
+                let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                format!(
+                    "{{\"name\":\"{}\",\"size\":{}}}",
+                    json_escape(name),
+                    size
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ticket\":\"{}\",\"secret\":\"{}\",\"expires_in\":3600,\"files\":[{}],\"total\":{}}}",
+            json_escape(&ticket.to_string()),
+            secret_hex,
+            files_json.join(","),
+            total
+        );
+    } else {
+        println!(
+            "Share this ticket with the receiver:\n\n{ticket}\n\n\
+            Share this secret separately (never in a command argument):\n\n{secret_hex}\n\
+            The code expires in 1 hour.\n"
+        );
+    }
 
     let started_at = Instant::now();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
@@ -125,7 +209,11 @@ async fn send(files: Vec<PathBuf>) -> Result<()> {
 
     endpoint.close().await;
     if confirmed {
-        println!("sent");
+        if json {
+            eprintln!("sent");
+        } else {
+            println!("sent");
+        }
         Ok(())
     } else {
         Err(anyhow::anyhow!(
@@ -196,12 +284,20 @@ async fn serve(
     Ok(confirmed)
 }
 
-async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
+async fn receive(
+    ticket: &str,
+    dir: PathBuf,
+    json: bool,
+    secret_env: Option<&str>,
+    secret_file: Option<&std::path::Path>,
+    yes: bool,
+    max_size: Option<u64>,
+) -> Result<()> {
     let ticket: EndpointTicket = ticket.parse().context("invalid ticket")?;
 
     // Read the secret (never from a command argument - fixes M1). Prompts
     // invisibly on a TTY; reads one line from piped stdin for automation.
-    let secret_hex = read_secret()?;
+    let secret_hex = read_secret(secret_env, secret_file)?;
     let secret = hex::decode(secret_hex.trim()).context("secret must be hex")?;
     ensure!(secret.len() == 16, "secret must be 16 bytes");
 
@@ -247,25 +343,55 @@ async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
     // Inspect names + total size before anything is written (req 3).
     let entries = read_manifest_header(&mut rx).await?;
     let total: u64 = entries.iter().map(|e| e.size).sum();
-    println!(
-        "Sender offers {} file(s), total {}:",
-        entries.len(),
-        human(total)
-    );
-    for e in &entries {
-        println!("  {} ({})", e.name, human(e.size));
+if let Some(limit) = max_size && total > limit {
+        if json {
+            eprintln!(
+                "{{\"error\":\"offered size {} exceeds --max-size {}\"}}",
+                total, limit
+            );
+        } else {
+            eprintln!(
+                "offered size {} exceeds --max-size limit {}",
+                human(total),
+                human(limit)
+            );
+        }
+        std::process::exit(EXIT_SIZE_LIMIT);
+    }
+    if !json {
+        println!(
+            "Sender offers {} file(s), total {}:",
+            entries.len(),
+            human(total)
+        );
+        for e in &entries {
+            println!("  {} ({})", e.name, human(e.size));
+        }
     }
 
-    let accepted = prompt_accept().await?;
+    let auto = yes || std::env::var("DROPWIRE_AUTO_ACCEPT").ok().as_deref() == Some("1");
+    let accepted = if auto {
+        true
+    } else {
+        prompt_accept().await?
+    };
     tx.write_all(&[if accepted { b'Y' } else { b'N' }]).await?;
     tx.flush().await?;
     if !accepted {
-        return Err(anyhow::anyhow!("transfer declined by receiver"));
+        if json {
+            eprintln!("{{\"error\":\"transfer declined by receiver\"}}");
+        }
+        std::process::exit(EXIT_DECLINED);
     }
 
     let saved = read_file_data(&mut rx, &entries, &dir).await?;
-    for p in &saved {
-        println!("saved {}", p.display());
+    if json {
+        let saved_json: Vec<String> = saved.iter().map(|p| format!("\"{}\"", json_escape(&p.display().to_string()))).collect();
+        println!("{{\"saved\":[{}],\"total\":{}}}", saved_json.join(","), total);
+    } else {
+        for p in &saved {
+            println!("saved {}", p.display());
+        }
     }
     tx.write_all(b"ok").await?;
     tx.finish()?;
@@ -276,10 +402,25 @@ async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
 }
 
 /// Read the shared secret: invisible prompt on a TTY, one piped line otherwise.
-fn read_secret() -> Result<String> {
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+fn read_secret(secret_env: Option<&str>, secret_file: Option<&std::path::Path>) -> Result<String> {
+    if let Some(var) = secret_env {
+        return std::env::var(var).map_err(|_| anyhow::anyhow!("environment variable {} is not set", var));
+    }
+    if let Some(path) = secret_file {
+        return std::fs::read_to_string(path)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| anyhow::anyhow!("cannot read secret file {}: {}", path.display(), e));
+    }
     if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("Enter the secret shared by the sender: ")
-            .context("failed to read secret")
+        rpassword::prompt_password("Enter the secret shared by the sender: ").context("failed to read secret")
     } else {
         let mut line = String::new();
         std::io::stdin()
