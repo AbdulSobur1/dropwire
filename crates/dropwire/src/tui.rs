@@ -532,6 +532,8 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
             app.next_id = app.next_id.wrapping_add(1);
         }
         NetEvent::TransferComplete { id } => {
+            app.ticket = None;
+            app.secret_hex = None;
             if let Some(t) = app.transfers.iter_mut().find(|t| t.id == id) {
                 t.status = Status::Complete;
                 for f in &mut t.files {
@@ -837,26 +839,39 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
         .collect();
 
     let has_incoming = !incoming.is_empty();
+    let has_code = app.ticket.is_some();
 
-    let constraints: Vec<Constraint> = if has_incoming {
-        vec![
-            Constraint::Length(1),
-            Constraint::Length((incoming.len() * 4 + 2) as u16),
-        ]
-    } else {
-        vec![Constraint::Min(0)]
-    };
+    if !has_incoming && !has_code {
+        let p = Paragraph::new("No transfers.")
+            .style(Style::default().fg(MUTED))
+            .block(Block::default().borders(Borders::NONE));
+        f.render_widget(p, area);
+        return;
+    }
 
+    let mut constraints: Vec<Constraint> = Vec::new();
+    if has_code {
+        constraints.push(Constraint::Length(6));
+    }
+    if has_incoming {
+        constraints.push(Constraint::Length(1)); // INCOMING label
+        constraints.push(Constraint::Length((incoming.len() * 4 + 2) as u16)); // transfers
+    }
+    constraints.push(Constraint::Min(0));
     let chunks = Layout::default()
         .direction(LayoutDirection::Vertical)
         .constraints(constraints)
         .split(area);
 
+    let code_slot: usize = if has_code { 1 } else { 0 };
+    if has_code {
+        render_code(f, chunks[0], app);
+    }
     if has_incoming {
         let label = Paragraph::new("INCOMING")
             .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
             .block(Block::default().borders(Borders::NONE));
-        f.render_widget(label, chunks[0]);
+        f.render_widget(label, chunks[code_slot]);
         let transfer_chunks = Layout::default()
             .direction(LayoutDirection::Vertical)
             .constraints(
@@ -865,18 +880,38 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     .map(|_| Constraint::Length(4))
                     .collect::<Vec<_>>(),
             )
-            .split(chunks[1]);
+            .split(chunks[code_slot + 1]);
         for (i, t) in incoming.iter().enumerate() {
             render_transfer(f, transfer_chunks[i], t, app.selected_transfer == i);
         }
     }
+}
 
-    if !has_incoming {
-        let p = Paragraph::new("No transfers.")
-            .style(Style::default().fg(MUTED))
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(p, chunks[0]);
-    }
+/// Show the active outgoing send's ticket and secret so the sender can relay
+/// the code to a receiver (CLI or TUI). Cleared when the transfer completes.
+fn render_code(f: &mut ratatui::Frame, area: Rect, app: &App) {
+    let ticket = app.ticket.clone().unwrap_or_default();
+    let secret = app.secret_hex.clone().unwrap_or_default();
+    let text = vec![
+        Line::from(Span::styled(
+            "SEND CODE — give this to the receiver",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("ticket: {ticket}"),
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            format!("secret: {secret}"),
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(Span::styled(
+            "expires in ~1 hour · the sender stops after this transfer",
+            Style::default().fg(MUTED),
+        )),
+    ];
+    let p = Paragraph::new(text).block(Block::default().borders(Borders::NONE));
+    f.render_widget(p, area);
 }
 
 fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, selected: bool) {
