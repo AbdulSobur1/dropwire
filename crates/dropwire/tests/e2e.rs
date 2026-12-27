@@ -375,8 +375,10 @@ fn stream_sender_close_mid_stream_errors() {
         .spawn()
         .unwrap();
 
-    // Kill sender mid-stream.
-    thread::sleep(Duration::from_secs(1));
+    // Kill sender mid-stream: give the receiver a moment to dial and start
+    // reading, then kill the sender while it is still streaming (20 MB will
+    // not finish in this window on localhost).
+    thread::sleep(Duration::from_millis(200));
     let _ = sender.kill();
     let _ = sender.wait();
 

@@ -13,3 +13,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+        env:
+          DROPWIRE_E2E: "1"
