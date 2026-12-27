@@ -268,7 +268,9 @@ pub async fn collect_files(
                 );
 
                 // Skip ignored files.
-                if let Some(r) = rules && r.is_ignored(&path, root) {
+                if let Some(r) = rules
+                    && r.is_ignored(&path, root)
+                {
                     skipped.push(name.clone());
                     continue;
                 }
