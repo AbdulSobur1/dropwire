@@ -472,3 +472,60 @@ fn stream_pipe_json_mode() {
         "sender --json should emit ticket/secret JSON: {sender_out}"
     );
 }
+
+/// The TUI must start without panicking when launched with no args and a
+/// non-interactive stdin. It is designed to run interactively, so we give it
+/// a few seconds, then stop it and assert no panic occurred (crossterm raw
+/// mode needs a terminal; a panic or abort here would be a bug).
+#[test]
+fn tui_no_args_no_tty_no_panic() {
+    let dir = tmpdir("tui-no-tty");
+    let out = dir.join("out.log");
+    let err = dir.join("err.log");
+    let mut child = Command::new(bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(fs::File::create(&out).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&err).unwrap()))
+        .spawn()
+        .unwrap();
+    let finished = wait_child(&mut child, Duration::from_secs(5));
+    if finished.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let out_str = fs::read_to_string(&out).unwrap_or_default();
+    let err_str = fs::read_to_string(&err).unwrap_or_default();
+    // Must not panic/abort on startup with a non-TTY stdin.
+    assert!(
+        !err_str.contains("panicked") && !out_str.contains("panicked"),
+        "no-args TUI panicked: out={out_str} err={err_str}"
+    );
+    if let Some(c) = finished {
+        assert_ne!(c, 101, "no-args TUI panicked without TTY: stderr={err_str}");
+    }
+}
+
+/// `dropwire` with no args should launch the TUI (not the CLI help/usage).
+/// In a non-TTY environment the TUI fails to start, but it must not print
+/// the CLI usage/help text instead.
+#[test]
+fn tui_no_args_does_not_print_cli_help() {
+    let dir = tmpdir("tui-no-args");
+    let out = dir.join("out.log");
+    let err = dir.join("err.log");
+    let mut child = Command::new(bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(fs::File::create(&out).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&err).unwrap()))
+        .spawn()
+        .unwrap();
+    let _ = wait_child(&mut child, Duration::from_secs(5));
+    let _ = child.kill();
+    let _ = child.wait();
+    let out_str = fs::read_to_string(&out).unwrap_or_default();
+    // If the TUI somehow printed CLI help, that's a bug.
+    assert!(
+        !out_str.contains("Usage: dropwire"),
+        "no-args must launch the TUI, not CLI help (stdout): {out_str}"
+    );
+}
