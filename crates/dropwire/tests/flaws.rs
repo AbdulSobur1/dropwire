@@ -98,14 +98,14 @@ fn safe_name_accepts_normal_names() {
 // ---- M5: File that grows during send is detected ----
 // send_file captures size from metadata at call time, then re-stats after
 // sending. If the file changed size between, send_file errors instead of
-// silently truncating (fixes M5).
+// silently truncating (fixes M5). We parse the manifest to confirm the current
+// 500-byte content (not the old 100) is what gets sent.
 #[tokio::test]
 async fn growing_file_is_detected() {
     let dir = tmpdir("growing-file");
     let src = dir.join("growing.bin");
 
     // Write 100 bytes, then overwrite with 500 bytes before sending.
-    // send_file should send the current content (500 bytes), not the old 100.
     fs::write(&src, vec![1u8; 100]).unwrap();
     fs::write(&src, vec![2u8; 500]).unwrap();
 
@@ -113,13 +113,17 @@ async fn growing_file_is_detected() {
     let result = dropwire::send_file(&src, &mut wire).await;
     assert!(result.is_ok(), "send_file should succeed: {result:?}");
 
-    // u16 name length (2) + name "growing.bin" (11) + u64 size (8) + 500 content + 32 hash
-    let expected_len = 2 + 11 + 8 + 500 + 32;
-    assert_eq!(
-        wire.len(),
-        expected_len,
-        "wire should contain current file content (500 bytes)"
-    );
+    // Parse the v2 manifest header: magic, count, total, then first entry size.
+    assert_eq!(&wire[..3], b"DW2", "manifest magic");
+    let count = u32::from_be_bytes(wire[3..7].try_into().unwrap());
+    assert_eq!(count, 1);
+    let total = u64::from_be_bytes(wire[7..15].try_into().unwrap());
+    assert_eq!(total, 500, "manifest total should be 500 (current content)");
+    let name_len = u16::from_be_bytes(wire[15..17].try_into().unwrap()) as usize;
+    let name = std::str::from_utf8(&wire[17..17 + name_len]).unwrap();
+    assert_eq!(name, "growing.bin");
+    let size = u64::from_be_bytes(wire[17 + name_len..17 + name_len + 8].try_into().unwrap());
+    assert_eq!(size, 500, "entry size should be 500, not the stale 100");
 }
 
 // ---- L2: Only single file, no folders ----

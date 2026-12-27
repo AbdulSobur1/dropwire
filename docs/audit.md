@@ -218,12 +218,19 @@ Still open:
 | ID | Issue | Plan |
 |----|-------|------|
 | M2 | Codes never expire / reveal addresses | Requires rendezvous service + PAKE codes (decision D-101 pending owner input) |
-| L1 | Bare percentage progress | Phase 2 |
-| L2 | One file only, no folders | Phase 2 |
-| L3 | iroh public relays only, no fallback | Configurable relay (Phase 2), offline LAN (Phase 7) |
+
+## Phase 2 status
+
+Fixed in Phase 2:
+
+| ID | Issue | Fix |
+|----|-------|-----|
+| L1 | Bare percentage progress | Human-readable progress with bytes (`XX%  N/M B`) (`crates/dropwire/src/lib.rs`) |
+| L2 | One file only, no folders | Manifest v2 protocol; `send_paths`/`receive_paths` for files + folders (`crates/dropwire/src/lib.rs`, `main.rs`) |
+| L3 | iroh public relays only | `DROPWIRE_RELAY` env var for custom relay (`crates/dropwire/src/main.rs`) |
 
 ## Recommendation
 
 Do not mark 1.0 ready until H1-H5 are fixed and tested (done in Phase 1). M2 must be
-resolved before 1.0; L1-L3 can be addressed in 1.0 or shortly after.
+resolved before 1.0.
 
