@@ -15,9 +15,11 @@ dropwire-core = { path = "../dropwire-core" }
 anyhow = "1.0.105"
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.27"
 getrandom = "0.4.4"
 hex = "0.4.3"
 iroh = "1.7.0"
 iroh-tickets = "1.0.0"
+ratatui = "0.27"
 rpassword = "6.0.1"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "time"] }

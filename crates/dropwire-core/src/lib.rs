@@ -15,6 +15,9 @@
 
 use anyhow::{Context, Result, ensure};
 use ignore::gitignore::Gitignore;
+use iroh::Endpoint;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh_tickets::endpoint::EndpointTicket;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,6 +37,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FILES: u32 = 10_000;
 /// Sanity cap so a corrupt size field cannot ask us to write endlessly.
 const MAX_TOTAL: u64 = 1 << 40; // 1 TiB
+
+/// Application-layer protocol identifier.
+pub const ALPN: &[u8] = b"dropwire/1";
 
 /// One manifest entry: a relative name (`/` separated) and its size.
 #[derive(Clone, Debug)]
@@ -106,6 +112,89 @@ where
     write_manifest_header(&opened, out).await?;
     write_file_data(&mut opened, out).await?;
     Ok(())
+}
+
+/// Serve one authenticated incoming sender connection.
+///
+/// Reads the peer's secret, verifies it against `secret`, sends the manifest
+/// header for `entries`, waits for an accept/decline byte, sends file data on
+/// accept, and returns `Ok(true)` only after the receiver confirms with "ok".
+/// Returns `Ok(false)` / an error if the peer declines, authenticates wrong,
+/// or never confirms.
+pub async fn serve_incoming(
+    conn: Connection,
+    secret: &[u8; 16],
+    entries: Vec<(PathBuf, String)>,
+) -> Result<bool> {
+    let (mut tx, mut rx) = conn.accept_bi().await?;
+
+    // Authenticate: peer sends its 16-byte secret; compare hashes.
+    let mut got = [0u8; 16];
+    timeout(STALL_TIMEOUT, rx.read_exact(&mut got))
+        .await
+        .map_err(|_| anyhow::anyhow!("authentication stalled"))??;
+    ensure!(blake3::hash(&got) == blake3::hash(secret), "wrong code");
+
+    let mut opened = open_files(&entries).await?;
+    write_manifest_header(&opened, &mut tx).await?;
+    tx.flush().await?;
+
+    // Wait for accept/decline.
+    let mut accept = [0u8; 1];
+    timeout(STALL_TIMEOUT, rx.read_exact(&mut accept))
+        .await
+        .map_err(|_| anyhow::anyhow!("accept/decline stalled"))??;
+    if accept[0] != b'Y' {
+        return Err(anyhow::anyhow!("transfer declined by receiver"));
+    }
+
+    write_file_data(&mut opened, &mut tx).await?;
+    tx.finish()?;
+
+    // Wait for the receiver's "ok" confirmation.
+    let mut ack = [0u8; 2];
+    timeout(STALL_TIMEOUT, rx.read_exact(&mut ack))
+        .await
+        .map_err(|_| anyhow::anyhow!("confirmation stalled"))??;
+    Ok(ack == *b"ok")
+}
+
+/// Connect to a ticket and authenticate.
+///
+/// Returns the connection, send stream, and receive stream. The caller then
+/// decides whether to read a manifest (file transfer) or a stream (pipe mode).
+pub async fn connect_and_authenticate(
+    endpoint: &Endpoint,
+    ticket: &EndpointTicket,
+    secret: &[u8; 16],
+) -> Result<(Connection, SendStream, RecvStream)> {
+    let conn = endpoint
+        .connect(ticket.endpoint_addr().clone(), ALPN)
+        .await
+        .context("could not reach the sender")?;
+    let (mut tx, rx) = conn.open_bi().await?;
+
+    // Send secret for authentication.
+    tx.write_all(secret).await?;
+    tx.flush().await?;
+
+    Ok((conn, tx, rx))
+}
+
+/// Connect to a ticket, authenticate, and read the manifest.
+///
+/// Returns the connection, send stream, receive stream, and parsed entries.
+/// The caller decides whether to accept or decline based on the entries.
+pub async fn receive_handshake(
+    endpoint: &Endpoint,
+    ticket: &EndpointTicket,
+    secret: &[u8; 16],
+) -> Result<(Connection, SendStream, RecvStream, Vec<Entry>)> {
+    let (conn, tx, mut rx) = connect_and_authenticate(endpoint, ticket, secret).await?;
+
+    // Read manifest header.
+    let entries = read_manifest_header(&mut rx).await?;
+    Ok((conn, tx, rx, entries))
 }
 
 /// Always excluded unless --no-ignore is set.
@@ -268,7 +357,9 @@ pub async fn collect_files(
                 );
 
                 // Skip ignored files.
-                if let Some(r) = rules && r.is_ignored(&path, root) {
+                if let Some(r) = rules
+                    && r.is_ignored(&path, root)
+                {
                     skipped.push(name.clone());
                     continue;
                 }

@@ -8,6 +8,8 @@ description = "dropwire core library: all transfer logic, no terminal or UI code
 anyhow = "1.0.105"
 blake3 = "1.8.9"
 ignore = "0.4"
+iroh = "1.7.0"
+iroh-tickets = "1.0.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "time"] }
 
 [lib]
