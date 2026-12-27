@@ -51,6 +51,9 @@ enum Command {
         /// Folder to save into
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Write received data to stdout instead of a file (for pipes).
+        #[arg(long)]
+        stdout: bool,
         /// Read the secret from this environment variable (hex, 16 bytes).
         #[arg(long)]
         secret_env: Option<String>,
@@ -75,6 +78,7 @@ async fn main() -> Result<()> {
         Command::Receive {
             ticket,
             dir,
+            stdout,
             secret_env,
             secret_file,
             yes,
@@ -83,6 +87,7 @@ async fn main() -> Result<()> {
             receive(
                 &ticket,
                 dir,
+                stdout,
                 json,
                 secret_env.as_deref(),
                 secret_file.as_deref(),
@@ -118,10 +123,13 @@ async fn build_endpoint() -> Result<Endpoint> {
 }
 
 async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
-    ensure!(!files.is_empty(), "no files given");
-    for f in &files {
-        ensure!(f.exists(), "{} does not exist", f.display());
+    let pipe = files.len() == 1 && files[0] == PathBuf::from("-");
+    if !pipe {
+        for f in &files {
+            ensure!(f.exists(), "{} does not exist", f.display());
+        }
     }
+    ensure!(!files.is_empty(), "no files given");
     let endpoint = build_endpoint().await?;
     // Wait for a relay so the code works across networks.
     if timeout(PATIENCE, endpoint.online()).await.is_err() {
@@ -191,7 +199,7 @@ async fn send(files: Vec<PathBuf>, json: bool) -> Result<()> {
                         let secret = secret;
                         let files = files.clone();
                         tokio::spawn(async move {
-                            match serve(incoming, &secret, &files, started_at).await {
+                            match serve(incoming, &secret, &files, started_at, pipe).await {
                                 Ok(ok) => { let _ = done_tx.send(ok); }
                                 Err(e) => eprintln!("transfer failed: {e:#}"),
                             }
@@ -230,6 +238,7 @@ async fn serve(
     secret: &[u8; 16],
     files: &[PathBuf],
     started_at: Instant,
+    pipe: bool,
 ) -> Result<bool> {
     // Code expiry (default 1 hour).
     if started_at.elapsed() > CODE_EXPIRY {
@@ -250,6 +259,18 @@ async fn serve(
     })
     .await??;
     eprintln!("connection: {}", link);
+
+    if pipe {
+        dropwire_core::send_stream(&mut tokio::io::stdin(), &mut tx).await?;
+        tx.finish()?;
+        let mut ack = [0u8; 2];
+        let confirmed = match timeout(Duration::from_secs(5), rx.read_exact(&mut ack)).await {
+            Ok(Ok(())) if ack == *b"ok" => true,
+            _ => false,
+        };
+        let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+        return Ok(confirmed);
+    }
 
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
     for f in files {
@@ -287,6 +308,7 @@ async fn serve(
 async fn receive(
     ticket: &str,
     dir: PathBuf,
+    stdout: bool,
     json: bool,
     secret_env: Option<&str>,
     secret_file: Option<&std::path::Path>,
@@ -339,6 +361,23 @@ async fn receive(
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&secret).await?;
     tx.flush().await?;
+
+    let pipe_mode = stdout || dir == PathBuf::from("-");
+    if pipe_mode {
+        dropwire_core::receive_stream(&mut rx, &mut tokio::io::stdout()).await?;
+        tokio::io::stdout().flush().await?;
+        tx.write_all(b"ok").await?;
+        tx.finish()?;
+        let _ = timeout(Duration::from_secs(5), tx.stopped()).await;
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+        if json {
+            eprintln!("{{\"status\":\"received\"}}");
+        } else {
+            eprintln!("received");
+        }
+        return Ok(());
+    }
 
     // Inspect names + total size before anything is written (req 3).
     let entries = read_manifest_header(&mut rx).await?;

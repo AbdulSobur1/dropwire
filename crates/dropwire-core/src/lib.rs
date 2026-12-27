@@ -515,3 +515,141 @@ impl Progress {
         }
     }
 }
+
+/// Stream arbitrary bytes from `input` to `out` with per-chunk BLAKE3
+/// verification on the receiver. Wire format:
+/// ```text
+/// magic   "DWS" (3 bytes)
+/// loop:
+///   chunk_len  u32   (0 = end of stream)
+///   chunk      chunk_len bytes
+///   hash       32 bytes BLAKE3(chunk)
+/// ```
+/// Total size is not known in advance; memory use is O(chunk size).
+pub async fn send_stream<R, W>(input: &mut R, out: &mut W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    out.write_all(b"DWS").await?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = timeout(STALL_TIMEOUT, input.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+        if n == 0 {
+            break;
+        }
+        let hash = blake3::hash(&buf[..n]);
+        out.write_u32(n as u32).await?;
+        out.write_all(&buf[..n]).await?;
+        out.write_all(hash.as_bytes()).await?;
+        out.flush().await?;
+    }
+    out.write_u32(0).await?;
+    out.flush().await?;
+    Ok(())
+}
+
+/// Receive a streamed byte sequence, verifying each chunk's BLAKE3 hash before
+/// writing it to `out`. Returns an error (and stops) on a corrupt or truncated
+/// stream; bytes already written to `out` are not rolled back.
+pub async fn receive_stream<R, W>(input: &mut R, out: &mut W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut magic = [0u8; 3];
+    timeout(STALL_TIMEOUT, input.read_exact(&mut magic))
+        .await
+        .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+    ensure!(&magic == b"DWS", "not a dropwire stream");
+    loop {
+        let chunk_len = timeout(STALL_TIMEOUT, input.read_u32())
+            .await
+            .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+        if chunk_len == 0 {
+            break;
+        }
+        let len = chunk_len as usize;
+        ensure!(len <= CHUNK, "chunk larger than expected");
+        let mut chunk = vec![0u8; len];
+        timeout(STALL_TIMEOUT, input.read_exact(&mut chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+        let mut hash = [0u8; 32];
+        timeout(STALL_TIMEOUT, input.read_exact(&mut hash))
+            .await
+            .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+        let computed = blake3::hash(&chunk);
+        ensure!(computed.as_bytes() == &hash, "chunk hash mismatch (corrupt stream)");
+        timeout(STALL_TIMEOUT, out.write_all(&chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("transfer stalled"))??;
+        out.flush().await?;
+    }
+    out.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_round_trip_and_corrupt_detected() {
+        let data: Vec<u8> = (0..130_000).map(|i| (i % 251) as u8).collect();
+        let id = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("dw-core-test-{}.bin", id));
+        let wire_path = tmp.with_extension("wire");
+        let got_path = tmp.with_extension("got");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wire_path);
+        let _ = std::fs::remove_file(&got_path);
+
+        tokio::fs::write(&tmp, &data).await.unwrap();
+
+        // round trip: data file -> wire file -> got file
+        {
+            let mut data_file = tokio::fs::File::open(&tmp).await.unwrap();
+            let mut wire_file = tokio::fs::File::create(&wire_path).await.unwrap();
+            send_stream(&mut data_file, &mut wire_file).await.unwrap();
+        }
+        {
+            let mut wire_file = tokio::fs::File::open(&wire_path).await.unwrap();
+            let mut got_file = tokio::fs::File::create(&got_path).await.unwrap();
+            receive_stream(&mut wire_file, &mut got_file).await.unwrap();
+        }
+        let got = tokio::fs::read(&got_path).await.unwrap();
+        assert_eq!(got, data);
+
+        // corrupt a data byte: magic(3) + chunk_len(4) => data starts at wire[7]
+        let mut wire_bytes = tokio::fs::read(&wire_path).await.unwrap();
+        wire_bytes[7 + 50] ^= 0xFF;
+        tokio::fs::write(&wire_path, &wire_bytes).await.unwrap();
+        {
+            let mut wire_file = tokio::fs::File::open(&wire_path).await.unwrap();
+            let mut got_file = tokio::fs::File::create(&got_path).await.unwrap();
+            let err = receive_stream(&mut wire_file, &mut got_file).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("hash mismatch") || msg.contains("stalled"),
+                "expected hash/stall error, got: {msg}"
+            );
+        }
+
+        // truncated stream (missing EOF marker)
+        let partial = &wire_bytes[..wire_bytes.len() - 1];
+        tokio::fs::write(&wire_path, partial).await.unwrap();
+        {
+            let mut wire_file = tokio::fs::File::open(&wire_path).await.unwrap();
+            let mut got_file = tokio::fs::File::create(&got_path).await.unwrap();
+            let err = receive_stream(&mut wire_file, &mut got_file).await.unwrap_err();
+            assert!(!err.to_string().is_empty(), "truncated stream must error");
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&wire_path);
+        let _ = std::fs::remove_file(&got_path);
+    }
+}
