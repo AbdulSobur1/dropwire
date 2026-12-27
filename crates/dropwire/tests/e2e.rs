@@ -1,0 +1,200 @@
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dropwire"))
+}
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dropwire-e2e-{}-{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn wait_for<F: Fn() -> bool>(timeout: Duration, f: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    f()
+}
+
+/// Spawn the sender for a file, redirecting stdout/stderr to files in `dir`.
+/// Returns the child (left running) plus the log paths.
+fn start_sender(dir: &Path, file: &Path) -> Child {
+    Command::new(bin())
+        .arg("send")
+        .arg(file)
+        .stdout(Stdio::from(
+            fs::File::create(dir.join("sender.out")).unwrap(),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(dir.join("sender.err")).unwrap(),
+        ))
+        .spawn()
+        .unwrap()
+}
+
+fn parse_ticket_secret(dir: &Path) -> Option<(String, String)> {
+    let lines = fs::read_to_string(dir.join("sender.out")).ok()?;
+    let ticket = lines
+        .lines()
+        .find(|l| l.starts_with("endpoint"))?
+        .trim()
+        .to_string();
+    let secret = lines
+        .lines()
+        .rfind(|l| l.len() == 32 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ticket.is_empty() || secret.is_empty() {
+        None
+    } else {
+        Some((ticket, secret))
+    }
+}
+
+/// Wait for a child to exit, with a timeout. Returns its exit code (or None on timeout).
+fn wait_child(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s.code().unwrap_or(-1)),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn run_receiver(
+    dir: &Path,
+    ticket: &str,
+    secret_file: &Path,
+    out_dir: &Path,
+    auto_accept: bool,
+) -> (i32, String, String) {
+    let envs = if auto_accept {
+        vec![("DROPWIRE_AUTO_ACCEPT", "1")]
+    } else {
+        vec![]
+    };
+    let mut cmd = Command::new(bin());
+    cmd.arg("receive").arg(ticket).arg("--dir").arg(out_dir);
+    cmd.stdin(Stdio::from(fs::File::open(secret_file).unwrap()))
+        .stdout(Stdio::from(fs::File::create(dir.join("recv.out")).unwrap()))
+        .stderr(Stdio::from(fs::File::create(dir.join("recv.err")).unwrap()));
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let code = wait_child(&mut child, Duration::from_secs(60)).unwrap_or(-999);
+    let out = fs::read_to_string(dir.join("recv.out")).unwrap_or_default();
+    let err = fs::read_to_string(dir.join("recv.err")).unwrap_or_default();
+    (code, out, err)
+}
+
+#[test]
+fn wrong_secret_then_correct_succeeds() {
+    if std::env::var("DROPWIRE_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = tmpdir("wrong-secret");
+    let src = dir.join("file.bin");
+    let data: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+    fs::write(&src, &data).unwrap();
+
+    let mut sender = start_sender(&dir, &src);
+    assert!(wait_for(Duration::from_secs(30), || parse_ticket_secret(
+        &dir
+    )
+    .is_some()));
+    let (ticket, secret) = parse_ticket_secret(&dir).unwrap();
+
+    // Wrong-secret attempt must not take the sender down (fix 1).
+    let wrong_secret_file = dir.join("wrong.txt");
+    fs::write(&wrong_secret_file, "00000000000000000000000000000000\n").unwrap();
+    let out1 = dir.join("out1");
+    fs::create_dir_all(&out1).unwrap();
+    let (code1, _, _) = run_receiver(&dir, &ticket, &wrong_secret_file, &out1, true);
+    assert_ne!(code1, 0, "wrong-secret receiver should fail");
+    // sender still alive (it kept accepting).
+    assert!(
+        sender.try_wait().unwrap().is_none(),
+        "sender must stay up after a failed attempt"
+    );
+
+    // Correct receiver must then succeed (fix 1).
+    let secret_file = dir.join("secret.txt");
+    fs::write(&secret_file, format!("{}\n", secret)).unwrap();
+    let out2 = dir.join("out2");
+    fs::create_dir_all(&out2).unwrap();
+    let (code2, recv_out, _) = run_receiver(&dir, &ticket, &secret_file, &out2, true);
+    assert_eq!(
+        code2, 0,
+        "correct receiver should succeed; recv.out={}",
+        recv_out
+    );
+    assert!(out2.join("file.bin").exists(), "file should be saved");
+    let got = fs::read(out2.join("file.bin")).unwrap();
+    assert_eq!(got, data, "received bytes must match");
+
+    let sender_out = fs::read_to_string(dir.join("sender.out")).unwrap_or_default();
+    assert!(
+        sender_out.contains("sent"),
+        "sender must report 'sent' on success"
+    );
+    let _ = sender.kill();
+    let _ = sender.wait();
+}
+
+#[test]
+fn receiver_sees_manifest_before_accepting() {
+    if std::env::var("DROPWIRE_E2E").ok().as_deref() != Some("1") {
+        return;
+    }
+    let dir = tmpdir("manifest");
+    let src = dir.join("file.bin");
+    let data: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+    fs::write(&src, &data).unwrap();
+
+    let mut sender = start_sender(&dir, &src);
+    assert!(wait_for(Duration::from_secs(30), || parse_ticket_secret(
+        &dir
+    )
+    .is_some()));
+    let (ticket, secret) = parse_ticket_secret(&dir).unwrap();
+
+    // Decline after seeing the manifest: stdin = secret then "n".
+    let secret_file = dir.join("secret.txt");
+    fs::write(&secret_file, format!("{}\nn\n", secret)).unwrap();
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let (code, recv_out, _) = run_receiver(&dir, &ticket, &secret_file, &out, false);
+    assert_ne!(code, 0, "declined transfer should not succeed");
+    assert!(
+        recv_out.contains("file.bin"),
+        "receiver must show file name before accepting: {}",
+        recv_out
+    );
+    assert!(
+        !out.join("file.bin").exists(),
+        "declined transfer must write nothing"
+    );
+
+    let _ = sender.kill();
+    let _ = sender.wait();
+}

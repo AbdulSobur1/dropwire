@@ -5,12 +5,22 @@ use iroh::{
     endpoint::{Incoming, presets},
 };
 use iroh_tickets::endpoint::EndpointTicket;
-use std::{path::PathBuf, time::Duration};
-use tokio::time::timeout;
+use std::{
+    io::{IsTerminal, Write as _},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::{fs, io::AsyncWriteExt, time::timeout};
+// Low-level sender primitives from the library (the binary is a separate crate).
+use dropwire::{
+    human, open_files, read_file_data, read_manifest_header, write_file_data, write_manifest_header,
+};
 
 const ALPN: &[u8] = b"dropwire/1";
 /// How long to wait for the initial handshake to complete.
 const PATIENCE: Duration = Duration::from_secs(15);
+/// Codes (ticket + secret) expire after this duration (no rendezvous / PAKE yet).
+const CODE_EXPIRY: Duration = Duration::from_hours(1);
 
 #[derive(Parser)]
 #[command(version, about = "Send a file straight to another computer")]
@@ -76,37 +86,67 @@ async fn send(files: Vec<PathBuf>) -> Result<()> {
     let secret_hex = hex::encode(secret);
     println!(
         "Share this ticket with the receiver:\n\n{ticket}\n\n\
-        Share this secret separately (never in a command argument):\n\n{secret_hex}\n"
+        Share this secret separately (never in a command argument):\n\n{secret_hex}\n\
+        The code expires in 1 hour.\n"
     );
 
+    let started_at = Instant::now();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
 
-    while let Some(incoming) = endpoint.accept().await {
-        let done_tx = done_tx.clone();
-        let secret = secret;
-        let files = files.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve(incoming, &secret, &files).await {
-                eprintln!("transfer failed: {e:#}");
-            } else {
-                let _ = done_tx.send(true);
+    // Keep accepting: a wrong-secret / declined peer is an Err and does not end
+    // the loop, so a good peer can still connect (fixes H1 + req 1). A completed
+    // transfer signals done with true (acknowledged) or false (acked lost); we
+    // report success only for true (fix 2 - never claim "sent" when unconfirmed).
+    let mut confirmed = false;
+    loop {
+        tokio::select! {
+            incoming = endpoint.accept() => {
+                match incoming {
+                    Some(incoming) => {
+                        let done_tx = done_tx.clone();
+                        let secret = secret;
+                        let files = files.clone();
+                        tokio::spawn(async move {
+                            match serve(incoming, &secret, &files, started_at).await {
+                                Ok(ok) => { let _ = done_tx.send(ok); }
+                                Err(e) => eprintln!("transfer failed: {e:#}"),
+                            }
+                        });
+                    }
+                    None => break,
+                }
             }
-        });
-
-        // One receiver by default: exit after the first success. Each
-        // connection is handled in its own task so a bad peer cannot block a
-        // good one (fixes H1).
-        if done_rx.recv().await.is_some() {
-            eprintln!("sent");
-            break;
+            got = done_rx.recv() => {
+                confirmed = matches!(got, Some(true));
+                break;
+            }
         }
     }
 
     endpoint.close().await;
-    Ok(())
+    if confirmed {
+        println!("sent");
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "delivery unconfirmed (receiver did not acknowledge)"
+        ))
+    }
 }
 
-async fn serve(incoming: Incoming, secret: &[u8; 16], files: &[PathBuf]) -> Result<()> {
+/// Handle one authenticated connection. Returns `Ok(true)` only after a valid
+/// "ok" confirmation from the receiver; `Ok(false)` if the file was transferred
+/// but the confirmation was lost (delivery unconfirmed).
+async fn serve(
+    incoming: Incoming,
+    secret: &[u8; 16],
+    files: &[PathBuf],
+    started_at: Instant,
+) -> Result<bool> {
+    // Code expiry (default 1 hour).
+    if started_at.elapsed() > CODE_EXPIRY {
+        return Err(anyhow::anyhow!("code expired"));
+    }
     let (conn, mut tx, mut rx) = timeout(PATIENCE, async {
         let conn = incoming.await?;
         let (tx, mut rx) = conn.accept_bi().await?;
@@ -116,25 +156,46 @@ async fn serve(incoming: Incoming, secret: &[u8; 16], files: &[PathBuf]) -> Resu
         anyhow::Ok((conn, tx, rx))
     })
     .await??;
-    dropwire::send_paths(files, &mut tx).await?;
+
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    for f in files {
+        let meta = fs::metadata(f).await?;
+        ensure!(meta.is_file(), "{} is not a file", f.display());
+        let name = f
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("file needs a readable name")?
+            .to_string();
+        entries.push((f.clone(), name));
+    }
+    let mut opened = open_files(&entries).await?;
+    write_manifest_header(&opened, &mut tx).await?;
+    tx.flush().await?;
+
+    // Wait for the receiver to accept (or decline) before sending any data.
+    let mut accept = [0u8; 1];
+    let got = timeout(Duration::from_secs(30), rx.read_exact(&mut accept)).await;
+    if !matches!(got, Ok(Ok(())) if accept[0] == b'Y') {
+        return Err(anyhow::anyhow!("receiver did not accept"));
+    }
+
+    write_file_data(&mut opened, &mut tx).await?;
     tx.finish()?;
-    // The receiver confirms after saving and verifying. If the confirm is
-    // lost, treat graceful close as success instead of failure (fixes H5).
-    let _ = timeout(Duration::from_secs(5), async {
-        let mut ack = [0u8; 2];
-        rx.read_exact(&mut ack).await
-    })
-    .await;
+
+    // Report success only after a valid "ok"; otherwise say unconfirmed.
+    let mut ack = [0u8; 2];
+    let got = timeout(Duration::from_secs(5), rx.read_exact(&mut ack)).await;
+    let confirmed = matches!(got, Ok(Ok(())) if ack == *b"ok");
     let _ = timeout(Duration::from_secs(5), conn.closed()).await;
-    Ok(())
+    Ok(confirmed)
 }
 
 async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
     let ticket: EndpointTicket = ticket.parse().context("invalid ticket")?;
 
-    // Read the secret interactively (never from a command argument - fixes M1).
-    let secret_hex = rpassword::prompt_password("Enter the secret shared by the sender: ")
-        .context("failed to read secret")?;
+    // Read the secret (never from a command argument - fixes M1). Prompts
+    // invisibly on a TTY; reads one line from piped stdin for automation.
+    let secret_hex = read_secret()?;
     let secret = hex::decode(secret_hex.trim()).context("secret must be hex")?;
     ensure!(secret.len() == 16, "secret must be 16 bytes");
 
@@ -147,7 +208,28 @@ async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
     .context("could not reach the sender")??;
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&secret).await?;
-    let saved = dropwire::receive_paths(&mut rx, &dir).await?;
+    tx.flush().await?;
+
+    // Inspect names + total size before anything is written (req 3).
+    let entries = read_manifest_header(&mut rx).await?;
+    let total: u64 = entries.iter().map(|e| e.size).sum();
+    println!(
+        "Sender offers {} file(s), total {}:",
+        entries.len(),
+        human(total)
+    );
+    for e in &entries {
+        println!("  {} ({})", e.name, human(e.size));
+    }
+
+    let accepted = prompt_accept().await?;
+    tx.write_all(&[if accepted { b'Y' } else { b'N' }]).await?;
+    tx.flush().await?;
+    if !accepted {
+        return Err(anyhow::anyhow!("transfer declined by receiver"));
+    }
+
+    let saved = read_file_data(&mut rx, &entries, &dir).await?;
     for p in &saved {
         println!("saved {}", p.display());
     }
@@ -157,4 +239,31 @@ async fn receive(ticket: &str, dir: PathBuf) -> Result<()> {
     conn.close(0u32.into(), b"done");
     endpoint.close().await;
     Ok(())
+}
+
+/// Read the shared secret: invisible prompt on a TTY, one piped line otherwise.
+fn read_secret() -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Enter the secret shared by the sender: ")
+            .context("failed to read secret")
+    } else {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| anyhow::anyhow!("read secret: {e}"))?;
+        Ok(line)
+    }
+}
+
+async fn prompt_accept() -> Result<bool> {
+    if std::env::var("DROPWIRE_AUTO_ACCEPT").ok().as_deref() == Some("1") {
+        return Ok(true);
+    }
+    print!("Accept these files? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| anyhow::anyhow!("read stdin: {e}"))?;
+    Ok(line.trim().eq_ignore_ascii_case("y") || line.trim() == "yes")
 }

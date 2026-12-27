@@ -17,9 +17,12 @@ async fn part_file_does_not_block_retry() {
     let out = dir.join("out");
     fs::create_dir_all(&out).unwrap();
 
-    // Simulate a leftover .part from a killed transfer.
+    // Simulate a leftover .part from a killed dropwire transfer. The .part
+    // format starts with our 4-byte marker (PART_MARKER in lib.rs); a stale
+    // dropwire .part keeps that marker, so retry may replace it.
+    const PART_MARKER: &[u8; 4] = b"DWPR"; // must match dropwire::lib::PART_MARKER
     let part = out.join("photo.bin.part");
-    fs::write(&part, b"stale").unwrap();
+    fs::write(&part, [PART_MARKER.as_slice(), b"partial-data"].concat()).unwrap();
 
     // Build a valid wire for photo.bin (300_000 bytes of 7).
     let src = dir.join("photo.bin");
@@ -38,6 +41,28 @@ async fn part_file_does_not_block_retry() {
     // Second receive of the same wire should fail (file already exists).
     let result2 = dropwire::receive_file(&mut &wire[..], &out).await;
     assert!(result2.is_err(), "retry should fail because file exists");
+}
+
+// ---- Fix 4: never delete/overwrite a .part we did not create ----
+#[tokio::test]
+async fn foreign_part_is_not_replaced() {
+    let dir = tmpdir("foreign-part");
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+
+    // A .part without our marker belongs to another tool - refuse, don't clobber.
+    let part = out.join("photo.bin.part");
+    fs::write(&part, b"someone-elses-data").unwrap();
+
+    let src = dir.join("photo.bin");
+    fs::write(&src, vec![7; 1000]).unwrap();
+    let mut wire = Vec::new();
+    dropwire::send_file(&src, &mut wire).await.unwrap();
+
+    let result = dropwire::receive_file(&mut &wire[..], &out).await;
+    assert!(result.is_err(), "foreign .part must be refused: {result:?}");
+    // The foreign .part must still be untouched.
+    assert_eq!(fs::read(&part).unwrap(), b"someone-elses-data");
 }
 
 // ---- M4: File name checks miss Windows reserved names ----
@@ -136,15 +161,4 @@ async fn send_file_rejects_directory() {
     let mut wire = Vec::new();
     let result = dropwire::send_file(&subdir, &mut wire).await;
     assert!(result.is_err(), "send_file on a directory should error");
-}
-
-// ---- H6 / M6: No network or CLI tests exist ----
-// Documented in docs/audit.md. Integration tests for CLI/endpoint binding are
-// added in Phase 1. This test is a placeholder to track the gap.
-#[test]
-#[allow(clippy::assertions_on_constants)]
-fn no_cli_or_network_tests_exist_yet() {
-    // This test passes; the gap is documented, not asserted here.
-    // Phase 1 adds CLI and endpoint integration tests.
-    assert!(true);
 }
