@@ -747,6 +747,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "ignore",
+ "iroh",
+ "iroh-tickets",
  "tokio",
 ]
 

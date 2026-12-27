@@ -6,7 +6,7 @@
 //! All transfer logic delegates to `dropwire-core`. This module handles
 //! terminal rendering, input, and orchestration only.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
 };
@@ -15,11 +15,12 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use dropwire_core::{
-    Entry, IgnoreRules, collect_files, human, open_files, read_file_data, read_manifest_header,
-    write_file_data, write_manifest_header,
+    ALPN, Entry, IgnoreRules, collect_files, human, read_file_data, receive_handshake,
+    serve_incoming,
 };
+use hex::encode as hex_encode;
 use iroh::Endpoint;
-use iroh::endpoint::{Incoming, IncomingAddr, presets};
+use iroh::endpoint::{Connection, Incoming, IncomingAddr, presets};
 use iroh_tickets::endpoint::EndpointTicket;
 use ratatui::{
     Terminal,
@@ -36,17 +37,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 
 /// Exact ASCII logo — do not redraw.
 const LOGO: &str = "\
 ╔╦╗╦═╗╔═╗╔═╗╦ ╦╦╦═╗╔═╗
  ║║╠╦╝║ ║╠═╝║║║║╠╦╝║╣
 ═╩╝╩╚═╚═╝╩  ╚╩╝╩╩╚═╚═╝";
-
-const PATIENCE: Duration = Duration::from_secs(15);
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-const CODE_EXPIRY: Duration = Duration::from_secs(3600);
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
@@ -95,7 +91,6 @@ struct Transfer {
     secret_hex: Option<String>,
     reveal_secret: bool,
     error: Option<String>,
-    saved_files: Vec<String>,
     total_transferred: u64,
     last_update: Instant,
     speed_samples: VecDeque<(Instant, u64)>,
@@ -117,6 +112,7 @@ struct App {
     status_message: Option<String>,
     ticket: Option<String>,
     send_secret: Option<[u8; 16]>,
+    secret_hex: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +125,10 @@ enum Screen {
 // --- messages between TUI loop and background network task ---
 
 enum NetEvent {
+    TicketReady {
+        ticket: String,
+        secret_hex: String,
+    },
     IncomingConnection {
         id: u64,
         files: Vec<Entry>,
@@ -149,27 +149,6 @@ enum NetEvent {
     },
 }
 
-enum NetCmd {
-    // Offer files for sending (called once before waiting for connections).
-    OfferFiles {
-        files: Vec<(PathBuf, String)>,
-        secret: [u8; 16],
-    },
-    // Receive: connect to a ticket.
-    Receive {
-        ticket: String,
-        secret: [u8; 16],
-        dir: PathBuf,
-    },
-    AcceptTransfer {
-        id: u64,
-    },
-    DeclineTransfer {
-        id: u64,
-    },
-    Close,
-}
-
 impl App {
     fn new() -> Self {
         Self {
@@ -186,22 +165,8 @@ impl App {
             status_message: None,
             ticket: None,
             send_secret: None,
+            secret_hex: None,
         }
-    }
-
-    fn speed_for_transfer(&self, id: u64) -> u64 {
-        let transfer = match self.transfers.iter().find(|t| t.id == id) {
-            Some(t) => t,
-            None => return 0,
-        };
-        let now = Instant::now();
-        transfer
-            .speed_samples
-            .iter()
-            .filter(|(ts, _)| now.duration_since(*ts) <= Duration::from_secs(2))
-            .map(|(_, b)| b)
-            .sum::<u64>()
-            / 2
     }
 }
 
@@ -277,22 +242,7 @@ async fn run_app_inner(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
 ) -> Result<()> {
-    let (net_cmd_tx, net_cmd_rx) = mpsc::unbounded_channel::<NetCmd>();
     let (net_event_tx, mut net_event_rx) = mpsc::unbounded_channel::<NetEvent>();
-
-    let endpoint = build_endpoint().await?;
-    let ticket = EndpointTicket::new(endpoint.addr());
-    let ticket_str = ticket.to_string();
-    app.ticket = Some(ticket_str.clone());
-    app.status_message = Some(format!("Share this ticket: {}", short_ticket(&ticket_str)));
-
-    // Spawn background network task with a clone of the endpoint.
-    let net_endpoint = endpoint.clone();
-    tokio::spawn(async move {
-        if let Err(e) = network_task(net_endpoint, net_cmd_rx, net_event_tx).await {
-            eprintln!("network task error: {e:#}");
-        }
-    });
 
     loop {
         terminal.draw(|f| render_ui(f, app))?;
@@ -300,7 +250,7 @@ async fn run_app_inner(
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) => {
-                    if handle_key(key, app, &net_cmd_tx).await? {
+                    if handle_key(key, app, &net_event_tx).await? {
                         break;
                     }
                 }
@@ -315,14 +265,13 @@ async fn run_app_inner(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let _ = net_cmd_tx.send(NetCmd::Close);
     Ok(())
 }
 
 async fn handle_key(
     key: KeyEvent,
     app: &mut App,
-    net_cmd_tx: &mpsc::UnboundedSender<NetCmd>,
+    net_event_tx: &mpsc::UnboundedSender<NetEvent>,
 ) -> Result<bool> {
     if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
         return Ok(true);
@@ -345,10 +294,11 @@ async fn handle_key(
                         }
                     };
                     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    let _ = net_cmd_tx.send(NetCmd::Receive {
-                        ticket,
-                        secret: secret_bytes,
-                        dir,
+                    let event_tx = net_event_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = receive_task(ticket, secret_bytes, dir, event_tx).await {
+                            eprintln!("receive error: {e:#}");
+                        }
                     });
                 }
                 return Ok(false);
@@ -381,7 +331,8 @@ async fn handle_key(
                 app.popup_filter.clear();
                 app.command.clear();
                 if !cmd.is_empty() {
-                    return execute_command(cmd, app, net_cmd_tx).await;
+                    let event_tx = net_event_tx.clone();
+                    return execute_command(cmd, app, event_tx).await;
                 }
             }
             KeyCode::Backspace => {
@@ -455,7 +406,8 @@ async fn handle_key(
             let cmd = app.command.trim().to_string();
             app.command.clear();
             if !cmd.is_empty() {
-                return execute_command(cmd, app, net_cmd_tx).await;
+                let event_tx = net_event_tx.clone();
+                return execute_command(cmd, app, event_tx).await;
             }
         }
         KeyCode::Backspace => {
@@ -468,11 +420,10 @@ async fn handle_key(
     }
     Ok(false)
 }
-
 async fn execute_command(
     cmd: String,
     app: &mut App,
-    net_cmd_tx: &mpsc::UnboundedSender<NetCmd>,
+    net_event_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<bool> {
     match cmd.as_str() {
         "/quit" | "/q" => return Ok(true),
@@ -499,6 +450,7 @@ async fn execute_command(
             return Ok(false);
         }
         let send_path = PathBuf::from(path);
+
         if !send_path.exists() {
             app.error = Some(format!("{path} does not exist"));
             app.screen = Screen::Error;
@@ -531,10 +483,13 @@ async fn execute_command(
         let mut s = [0u8; 16];
         getrandom::fill(&mut s).context("failed to generate secret")?;
         app.send_secret = Some(s);
+        app.secret_hex = Some(hex_encode(s));
 
-        let _ = net_cmd_tx.send(NetCmd::OfferFiles {
-            files: send_paths,
-            secret: s,
+        let event_tx = net_event_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = send_task(send_paths, s, event_tx).await {
+                eprintln!("send error: {e:#}");
+            }
         });
         app.screen = Screen::Transfers;
         app.status_message = Some("preparing send…".to_string());
@@ -560,6 +515,12 @@ async fn execute_command(
 
 fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
     match event {
+        NetEvent::TicketReady { ticket, secret_hex } => {
+            app.ticket = Some(ticket);
+            app.secret_hex = Some(secret_hex);
+            app.screen = Screen::Transfers;
+            app.status_message = Some("Sending… waiting for connections.".to_string());
+        }
         NetEvent::IncomingConnection {
             id,
             files,
@@ -593,7 +554,6 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
                 secret_hex: None,
                 reveal_secret: false,
                 error: None,
-                saved_files: Vec::new(),
                 total_transferred: 0,
                 last_update: Instant::now(),
                 speed_samples: VecDeque::new(),
@@ -659,169 +619,112 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
 }
 
 /// Build the iroh endpoint (direct + relay).
-async fn build_endpoint() -> Result<Endpoint> {
-    Ok(Endpoint::builder(presets::N0)
-        .alpns(vec![b"dropwire/1".to_vec()])
-        .bind()
-        .await
-        .context("failed to bind iroh endpoint")?)
-}
+// --- Background network tasks ---
 
-// --- Background network task ---
-
-async fn network_task(
-    endpoint: Endpoint,
-    mut cmd_rx: mpsc::UnboundedReceiver<NetCmd>,
+/// Send task: bind endpoint, create ticket, accept connections, serve each via dropwire-core.
+async fn send_task(
+    files: Vec<(PathBuf, String)>,
+    secret: [u8; 16],
     event_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<()> {
-    let mut pending_files: Option<Vec<(PathBuf, String)>> = None;
-    let mut pending_secret: Option<[u8; 16]> = None;
+    let endpoint = Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .context("failed to bind iroh endpoint")?;
+
+    let ticket = EndpointTicket::new(endpoint.addr());
+    let ticket_str = ticket.to_string();
+    let secret_hex = hex_encode(secret);
+
+    let _ = event_tx.send(NetEvent::TicketReady {
+        ticket: ticket_str.clone(),
+        secret_hex,
+    });
 
     loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(NetCmd::Close) => break,
-                    None => break,
-                    Some(NetCmd::OfferFiles { files, secret }) => {
-                        pending_files = Some(files);
-                        pending_secret = Some(secret);
+        match endpoint.accept().await {
+            Some(incoming) => {
+                let event_tx = event_tx.clone();
+                let files = files.clone();
+                tokio::spawn(async move {
+                    match serve_connection(incoming, &secret, files, event_tx.clone()).await {
+                        Ok(true) => {
+                            let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
+                        }
+                        Ok(false) => {
+                            let _ = event_tx.send(NetEvent::TransferFailed {
+                                id: 0,
+                                error: "delivery unconfirmed".to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(NetEvent::TransferFailed {
+                                id: 0,
+                                error: e.to_string(),
+                            });
+                        }
                     }
-                    Some(NetCmd::Receive { ticket, secret, dir }) => {
-                        let event_tx = event_tx.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = run_receive(ticket, secret, dir, event_tx).await {
-                                eprintln!("receive error: {e:#}");
-                            }
-                        });
-                    }
-                    Some(NetCmd::AcceptTransfer { id }) => {
-                        // Handled by per-connection tasks via their accept channels.
-                        let _ = id;
-                    }
-                    Some(NetCmd::DeclineTransfer { id }) => {
-                        let _ = id;
-                    }
-                }
+                });
             }
-            incoming = endpoint.accept() => {
-                match incoming {
-                    Some(incoming) => {
-                        let files = pending_files.take();
-                        let secret = pending_secret.take();
-                        let event_tx = event_tx.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_incoming(
-                                incoming, files, secret, event_tx,
-                            ).await {
-                                eprintln!("incoming error: {e:#}");
-                            }
-                        });
-                    }
-                    None => break,
-                }
-            }
+            None => break,
         }
     }
+
     Ok(())
 }
 
-/// Handle an incoming connection on the sender side.
-/// Authenticates with the pending secret, sends manifest, waits for accept/decline,
-/// then transfers data.
-async fn handle_incoming(
+/// Serve one sender connection using dropwire-core's serve_incoming.
+/// Returns Ok(true) only after the receiver confirms with "ok".
+async fn serve_connection(
     incoming: Incoming,
-    files: Option<Vec<(PathBuf, String)>>,
-    secret: Option<[u8; 16]>,
-    event_tx: mpsc::UnboundedSender<NetEvent>,
-) -> Result<()> {
-    let link_type = match incoming.remote_addr() {
+    secret: &[u8; 16],
+    files: Vec<(PathBuf, String)>,
+    _event_tx: mpsc::UnboundedSender<NetEvent>,
+) -> Result<bool> {
+    let _link_type = match incoming.remote_addr() {
         IncomingAddr::Ip(_) => LinkType::Direct,
         IncomingAddr::Relay { .. } => LinkType::Relay,
         _ => LinkType::Direct,
     };
 
-    let (conn, mut tx, mut rx) = timeout(PATIENCE, async {
-        let conn = incoming.await?;
-        let (tx, mut rx) = conn.accept_bi().await?;
-        let mut got = [0u8; 16];
-        rx.read_exact(&mut got).await?;
-        let expected = blake3::hash(&secret.unwrap_or([0u8; 16]));
-        let got_hash = blake3::hash(&got);
-        ensure!(expected == got_hash, "wrong secret from peer");
-        anyhow::Ok((conn, tx, rx))
-    })
-    .await??;
-
-    let files = files.ok_or_else(|| anyhow::anyhow!("no files offered"))?;
-
-    // Open all files and send manifest header.
-    let mut opened = open_files(&files).await?;
-    write_manifest_header(&opened, &mut tx).await?;
-
-    // Wait for accept/decline from the receiver.
-    let mut accept = [0u8; 1];
-    match timeout(STALL_TIMEOUT, rx.read_exact(&mut accept)).await {
-        Ok(Ok(())) if accept[0] == b'Y' => {}
-        Ok(Ok(())) => return Err(anyhow::anyhow!("transfer declined by peer")),
-        Ok(Err(_)) => {
-            return Err(anyhow::anyhow!(
-                "connection ended while waiting for accept/decline"
-            ));
-        }
-        Err(_) => return Err(anyhow::anyhow!("timed out waiting for accept/decline")),
-    }
-
-    // Send file data.
-    write_file_data(&mut opened, &mut tx).await?;
-
-    let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
-    Ok(())
+    let conn = incoming.await.context("incoming connection dropped")?;
+    let confirmed = serve_incoming(conn, secret, files).await?;
+    Ok(confirmed)
 }
 
-async fn run_send(
-    _files: Vec<(PathBuf, String)>,
-    _secret: [u8; 16],
-    _event_tx: mpsc::UnboundedSender<NetEvent>,
-) -> Result<()> {
-    Ok(())
-}
-
-async fn run_receive(
+/// Receive task: connect to ticket, authenticate, read manifest,
+/// wait for accept/decline from UI, transfer data if accepted.
+async fn receive_task(
     ticket: String,
     secret: [u8; 16],
     dir: PathBuf,
     event_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<()> {
-    let endpoint = build_endpoint().await?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .context("failed to bind iroh endpoint")?;
+
     let ticket_parsed: EndpointTicket = ticket.parse().context("invalid ticket")?;
 
-    let conn = timeout(
-        PATIENCE,
-        endpoint.connect(ticket_parsed.endpoint_addr().clone(), b"dropwire/1"),
-    )
-    .await
-    .context("failed to connect to sender")??;
-    let (mut tx, mut rx) = timeout(PATIENCE, conn.open_bi())
-        .await
-        .context("failed to open stream")??;
+    let (conn, mut tx, mut rx, entries) =
+        receive_handshake(&endpoint, &ticket_parsed, &secret).await?;
 
-    // Send secret hash for authentication.
-    let hash = blake3::hash(&secret);
-    tx.write_all(hash.as_bytes()).await?;
-    tx.flush().await?;
+    let link_type_str = detect_link_type(&conn, &ticket_parsed);
+    let link_type = if link_type_str == "relayed" {
+        LinkType::Relay
+    } else {
+        LinkType::Direct
+    };
 
-    // Read manifest header.
-    let entries = read_manifest_header(&mut rx).await?;
-
-    // Send event to TUI to show incoming files.
-    // We need an accept channel... for now auto-accept.
     let (accept_tx, mut accept_rx) = mpsc::unbounded_channel::<bool>();
 
     let _ = event_tx.send(NetEvent::IncomingConnection {
         id: 0,
         files: entries.clone(),
-        link_type: LinkType::Direct,
+        link_type,
         accept_tx,
     });
 
@@ -832,7 +735,7 @@ async fn run_receive(
     };
 
     if accepted {
-        let _ = tx.write_all(&[b'Y']).await?;
+        tx.write_all(&[b'Y']).await?;
         tx.flush().await?;
         let saved = read_file_data(&mut rx, &entries, &dir).await?;
         let saved_names: Vec<String> = saved
@@ -845,12 +748,51 @@ async fn run_receive(
             .collect();
         let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
         let _ = saved_names;
+        // Confirm delivery to the sender.
+        tx.write_all(b"ok").await?;
+        tx.flush().await?;
     } else {
-        let _ = tx.write_all(&[b'N']).await?;
+        tx.write_all(&[b'N']).await?;
         tx.flush().await?;
     }
 
+    conn.close(0u32.into(), b"done");
+    endpoint.close().await;
+
     Ok(())
+}
+
+/// Detect whether a connection is direct, relayed, or unknown.
+fn detect_link_type(conn: &Connection, ticket: &EndpointTicket) -> &'static str {
+    let mut found = None;
+    for _ in 0..10 {
+        let paths = conn.paths();
+        if !paths.is_empty() {
+            let mut relayed = false;
+            let mut direct = false;
+            for p in paths.iter() {
+                match p.remote_addr() {
+                    iroh::TransportAddr::Relay(_) => relayed = true,
+                    iroh::TransportAddr::Ip(_) => direct = true,
+                    _ => {}
+                }
+            }
+            found = Some(if relayed && !direct {
+                "relayed"
+            } else {
+                "direct"
+            });
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    found.unwrap_or_else(|| {
+        if ticket.endpoint_addr().relay_urls().next().is_some() {
+            "relayed"
+        } else {
+            "direct"
+        }
+    })
 }
 
 // --- Rendering ---
@@ -1011,7 +953,6 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     .collect::<Vec<_>>(),
             )
             .split(chunks[idx]);
-        idx += 1;
         for (i, t) in incoming.iter().enumerate() {
             render_transfer(f, transfer_chunks[i], t, app.selected_transfer == i);
         }

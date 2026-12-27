@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use iroh::{
     Endpoint, RelayMap, RelayMode, RelayUrl,
-    endpoint::{Incoming, IncomingAddr, presets},
+    endpoint::{Connection, Incoming, IncomingAddr, presets},
 };
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
@@ -12,10 +12,11 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, time::timeout};
 // Low-level sender primitives from the library (the binary is a separate crate).
-use dropwire::{
-    human, open_files, read_file_data, read_manifest_header, write_file_data, write_manifest_header,
+use dropwire::{human, tui::run_tui};
+use dropwire_core::{
+    CollectResult, IgnoreRules, collect_files, connect_and_authenticate, read_file_data,
+    receive_handshake, send_stream, serve_incoming,
 };
-use dropwire_core::{CollectResult, IgnoreRules, collect_files};
 
 const ALPN: &[u8] = b"dropwire/1";
 /// Exit codes (documented for scripting/CI).
@@ -36,7 +37,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -83,12 +84,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let json = cli.json;
     let res = match cli.command {
-        Command::Send {
+        Some(Command::Send {
             files,
             no_ignore,
             include_hidden,
-        } => send(files, json, no_ignore, include_hidden).await,
-        Command::Receive {
+        }) => send(files, json, no_ignore, include_hidden).await,
+        Some(Command::Receive {
             ticket,
             dir,
             stdout,
@@ -96,7 +97,7 @@ async fn main() -> Result<()> {
             secret_file,
             yes,
             max_size,
-        } => {
+        }) => {
             receive(
                 &ticket,
                 dir,
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        None => run_tui(),
     };
     if let Err(e) = &res {
         if json {
@@ -133,6 +135,39 @@ async fn build_endpoint() -> Result<Endpoint> {
         builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([relay])));
     }
     Ok(builder.bind().await?)
+}
+
+/// Detect whether a connection is direct, relayed, or unknown.
+fn detect_link_type(conn: &Connection, ticket: &EndpointTicket) -> &'static str {
+    let mut found = None;
+    for _ in 0..10 {
+        let paths = conn.paths();
+        if !paths.is_empty() {
+            let mut relayed = false;
+            let mut direct = false;
+            for p in paths.iter() {
+                match p.remote_addr() {
+                    iroh::TransportAddr::Relay(_) => relayed = true,
+                    iroh::TransportAddr::Ip(_) => direct = true,
+                    _ => {}
+                }
+            }
+            found = Some(if relayed && !direct {
+                "relayed"
+            } else {
+                "direct"
+            });
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    found.unwrap_or_else(|| {
+        if ticket.endpoint_addr().relay_urls().next().is_some() {
+            "relayed"
+        } else {
+            "direct"
+        }
+    })
 }
 
 async fn send(
@@ -264,8 +299,8 @@ async fn send(
 }
 
 /// Handle one authenticated connection. Returns `Ok(true)` only after a valid
-/// "ok" confirmation from the receiver; `Ok(false)` if the file was transferred
-/// but the confirmation was lost (delivery unconfirmed).
+/// Handle one authenticated sender connection.
+/// Returns `Ok(true)` only after the receiver confirms with "ok".
 async fn serve(
     incoming: Incoming,
     secret: &[u8; 16],
@@ -282,19 +317,22 @@ async fn serve(
         IncomingAddr::Relay { .. } => "relayed",
         _ => "unknown",
     };
-    let (conn, mut tx, mut rx) = timeout(PATIENCE, async {
+    let conn = timeout(PATIENCE, async {
         let conn = incoming.await?;
-        let (tx, mut rx) = conn.accept_bi().await?;
-        let mut got = [0u8; 16];
-        rx.read_exact(&mut got).await?;
-        ensure!(blake3::hash(&got) == blake3::hash(secret), "wrong code");
-        anyhow::Ok((conn, tx, rx))
+        anyhow::Ok(conn)
     })
-    .await??;
+    .await
+    .context("incoming connection timed out")??;
     eprintln!("connection: {}", link);
 
     if pipe {
-        dropwire_core::send_stream(&mut tokio::io::stdin(), &mut tx).await?;
+        let (mut tx, mut rx) = timeout(PATIENCE, conn.accept_bi())
+            .await
+            .context("failed to accept stream")??;
+        let mut got = [0u8; 16];
+        rx.read_exact(&mut got).await?;
+        ensure!(blake3::hash(&got) == blake3::hash(secret), "wrong code");
+        send_stream(&mut tokio::io::stdin(), &mut tx).await?;
         tx.finish()?;
         let mut ack = [0u8; 2];
         let confirmed = matches!(
@@ -305,25 +343,7 @@ async fn serve(
         return Ok(confirmed);
     }
 
-    let mut opened = open_files(&entries).await?;
-    write_manifest_header(&opened, &mut tx).await?;
-    tx.flush().await?;
-
-    // Wait for the receiver to accept (or decline) before sending any data.
-    let mut accept = [0u8; 1];
-    let got = timeout(Duration::from_secs(30), rx.read_exact(&mut accept)).await;
-    if !matches!(got, Ok(Ok(())) if accept[0] == b'Y') {
-        return Err(anyhow::anyhow!("receiver did not accept"));
-    }
-
-    write_file_data(&mut opened, &mut tx).await?;
-    tx.finish()?;
-
-    // Report success only after a valid "ok"; otherwise say unconfirmed.
-    let mut ack = [0u8; 2];
-    let got = timeout(Duration::from_secs(5), rx.read_exact(&mut ack)).await;
-    let confirmed = matches!(got, Ok(Ok(())) if ack == *b"ok");
-    let _ = timeout(Duration::from_secs(5), conn.closed()).await;
+    let confirmed = serve_incoming(conn, secret, entries).await?;
     Ok(confirmed)
 }
 
@@ -343,53 +363,19 @@ async fn receive(
     // invisibly on a TTY; reads one line from piped stdin for automation.
     let secret_hex = read_secret(secret_env, secret_file)?;
     let secret = hex::decode(secret_hex.trim()).context("secret must be hex")?;
-    ensure!(secret.len() == 16, "secret must be 16 bytes");
-
-    let endpoint = build_endpoint().await?;
-    let conn = timeout(
-        PATIENCE,
-        endpoint.connect(ticket.endpoint_addr().clone(), ALPN),
-    )
-    .await
-    .context("could not reach the sender")??;
-    let link = {
-        let mut found = None;
-        for _ in 0..10 {
-            let paths = conn.paths();
-            if !paths.is_empty() {
-                let mut relayed = false;
-                let mut direct = false;
-                for p in paths.iter() {
-                    match p.remote_addr() {
-                        iroh::TransportAddr::Relay(_) => relayed = true,
-                        iroh::TransportAddr::Ip(_) => direct = true,
-                        _ => {}
-                    }
-                }
-                found = Some(if relayed && !direct {
-                    "relayed"
-                } else {
-                    "direct"
-                });
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        found.unwrap_or_else(|| {
-            if ticket.endpoint_addr().relay_urls().next().is_some() {
-                "relayed"
-            } else {
-                "direct"
-            }
-        })
-    };
-    eprintln!("connection: {}", link);
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    tx.write_all(&secret).await?;
-    tx.flush().await?;
+    let secret_arr: [u8; 16] = secret
+        .as_slice()
+        .try_into()
+        .context("secret must be 16 bytes")?;
 
     let pipe_mode = stdout || dir == PathBuf::from("-");
+    let endpoint = build_endpoint().await?;
+
     if pipe_mode {
+        let (conn, mut tx, mut rx) =
+            connect_and_authenticate(&endpoint, &ticket, &secret_arr).await?;
+        let link = detect_link_type(&conn, &ticket);
+        eprintln!("connection: {}", link);
         dropwire_core::receive_stream(&mut rx, &mut tokio::io::stdout()).await?;
         tokio::io::stdout().flush().await?;
         tx.write_all(b"ok").await?;
@@ -405,8 +391,10 @@ async fn receive(
         return Ok(());
     }
 
-    // Inspect names + total size before anything is written (req 3).
-    let entries = read_manifest_header(&mut rx).await?;
+    let (conn, mut tx, mut rx, entries) =
+        receive_handshake(&endpoint, &ticket, &secret_arr).await?;
+    let link = detect_link_type(&conn, &ticket);
+    eprintln!("connection: {}", link);
     let total: u64 = entries.iter().map(|e| e.size).sum();
     if let Some(limit) = max_size
         && total > limit
