@@ -1,10 +1,14 @@
 [package]
 name = "dropwire-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "dropwire core library: all transfer logic, no terminal or UI code"
 
 [dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+ignore = "0.4"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "fs", "io-util", "time"] }
 
 [lib]
 path = "src/lib.rs"

@@ -64,13 +64,13 @@ interactively via `rpassword` (not echoed to terminal). Never passed as a CLI ar
 secret in the human's hand.
 **File:** `crates/dropwire/src/main.rs`, `crates/dropwire/Cargo.toml` (rpassword dep)
 
-## D-009: Code expiry (pending)
+## D-009: Code expiry (interim in v0.2; full fix deferred to D-101)
 
 **Problem:** M2 - codes never expire; iroh tickets reveal sender addresses.
-**Decision:** Requires a rendezvous service with PAKE-based short codes. Full implementation
-is a larger architectural change (D-101). For now, documented as pending; iroh tickets
-continue to work for 1.0.
-**Rationale:** Building a rendezvous service is out of scope for this phase.
+**Decision:** Interim (v0.2): default 1-hour code expiry (`CODE_EXPIRY`), documented
+address visibility. Full fix (rendezvous + PAKE, short codes) deferred to 1.1 (D-101).
+**Rationale:** Keeps the v0.2 batch scoped while honestly documenting the limitation.
+**File:** `crates/dropwire/src/main.rs` (`CODE_EXPIRY`)
 
 ## Pending decisions (Phase 2+)
 
@@ -79,3 +79,28 @@ continue to work for 1.0.
 - Resume implementation: iroh-blobs vs custom chunked (D-103)
 - Rendezvous service: self-hosted vs public default (D-104)
 - Desktop framework: Tauri vs other (D-105)
+
+## D-010: v0.2 interim M2 fixes (option 3) (resolved)
+
+**Problem:** M2 - iroh tickets reveal sender addresses and never expire; no rendezvous/PAKE.
+**Decision:** Ship a best-effort v0.2 batch without a rendezvous service: (1) keep
+accepting after a failed/wrong-secret attempt so a bad peer cannot block a good one;
+(2) report success only after a valid `"ok"` acknowledgement, otherwise "delivery
+unconfirmed" with a non-zero exit; (3) receiver inspects file names + total size and
+must accept before anything is written; (4) never delete/overwrite a `.part` file
+dropwire did not create (4-byte `DWPR` marker); (5) code expiry default 1 hour
+(`CODE_EXPIRY`), documented address visibility. Proper fix (rendezvous + PAKE + short
+codes) deferred to 1.1 (D-101).
+**Rationale:** Unblocks real-world use now without the larger architectural change;
+no security claim beyond "tickets still reveal addresses, 1h expiry".
+**Files:** `crates/dropwire/src/main.rs`, `crates/dropwire/src/lib.rs`
+
+## D-101: Rendezvous service with PAKE short codes (deferred to 1.1)
+
+**Problem:** iroh tickets expose the sender's network address and never expire.
+**Decision (planned):** A rendezvous service that hands out short PAKE-based codes;
+sender and receiver authenticate via PAKE, then exchange the iroh ticket out of band
+of the rendezvous. Full implementation is a larger architectural change and is
+deliberately deferred from v0.2 to keep the interim release scoped.
+**Rationale:** Building a rendezvous service is out of scope for the v0.2 batch;
+1.0 readiness is blocked on this (per audit H/M gate).

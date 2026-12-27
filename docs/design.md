@@ -158,3 +158,32 @@ On metered connections, a confirmation prompt is required before starting.
 - **Disk full**: "Not enough free space. Need X MB, have Y MB."
 - **Connection lost mid-transfer**: "Transfer paused. Resume when you're ready."
 - **Confirm lost**: Receiver has file; sender reports "sent" after a grace period instead of failure.
+
+## 10. Pipe mode (`dropwire send -` / `dropwire receive <code> --stdout`)
+
+- `dropwire send -` reads bytes from stdin and streams them to the receiver.
+- `dropwire receive <code> --stdout` writes verified bytes to stdout.
+- Data flows only on stdout; prompts, progress, and the ticket/secret go to stderr
+  (or to stdout only when `--json` is used, which emits a single JSON object).
+- Total size is unknown for pipes; there is no manifest preview or accept prompt.
+  The consumer controls flow by keeping or closing the stream.
+- Every chunk is verified with BLAKE3 before being written to stdout. If a chunk is
+  corrupt or the stream is cut off, `dropwire receive` exits non-zero.
+- Because chunks are written as they are verified, a consumer may have already
+  consumed partial data when the stream fails. Use shell safeguards:
+  - `set -o pipefail` so a failing `dropwire receive` fails the whole pipeline.
+  - Wrap database restores in a transaction so a partial stream is rolled back:
+    `dropwire receive <code> --stdout | psql -v ON_ERROR_STOP=1 mydb`
+    (or begin/commit around the pipe).
+
+Exit codes: 0 success, 1 transfer/I/O error, 2 usage error, 3 declined, 4 size limit.
+
+## 11. Folder sending and ignore rules
+
+- `dropwire send <folder>` walks the folder recursively and sends every file.
+- `.gitignore` and `.dropwireignore` in the folder root are respected by default.
+- `.git` and `.env` are always excluded, even without ignore files.
+- Hidden files/dirs (names starting with `.`) are skipped by default; use `--include-hidden`
+  to include them (receiver must approve).
+- `--no-ignore` disables all ignore rules (except `.git`/`.env`).
+- Skipped files are listed on stderr so the sender knows what was omitted.
