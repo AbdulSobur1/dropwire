@@ -112,7 +112,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        None => run_tui(),
+        None => run_tui().await,
     };
     if let Err(e) = &res {
         if json {

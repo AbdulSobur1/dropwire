@@ -184,7 +184,7 @@ fn speed_graph(samples: &[(Instant, u64)], width: usize) -> String {
 }
 
 /// Public entry point: sets up terminal, runs the async app, restores terminal.
-pub fn run_tui() -> Result<()> {
+pub async fn run_tui() -> Result<()> {
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -194,9 +194,7 @@ pub fn run_tui() -> Result<()> {
 
     let mut app = App::new();
     let mut terminal = setup_terminal()?;
-    let result = tokio::runtime::Runtime::new()
-        .context("failed to create tokio runtime")?
-        .block_on(run_app_inner(&mut terminal, &mut app));
+    let result = run_app_inner(&mut terminal, &mut app).await;
     let _ = restore_terminal(&mut terminal);
     result
 }
