@@ -52,7 +52,6 @@ const STATUS_RED: Color = Color::Red;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Direction {
-    Outgoing,
     Incoming,
 }
 
@@ -64,9 +63,7 @@ enum LinkType {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
-    Queued,
     Waiting,
-    Active,
     Complete,
     Failed,
 }
@@ -76,7 +73,6 @@ struct TransferFile {
     name: String,
     size: u64,
     transferred: u64,
-    last_transferred: u64,
     status: Status,
 }
 
@@ -87,12 +83,7 @@ struct Transfer {
     files: Vec<TransferFile>,
     status: Status,
     link_type: LinkType,
-    ticket: Option<String>,
-    secret_hex: Option<String>,
-    reveal_secret: bool,
     error: Option<String>,
-    total_transferred: u64,
-    last_update: Instant,
     speed_samples: VecDeque<(Instant, u64)>,
     accept_tx: Option<mpsc::UnboundedSender<bool>>,
 }
@@ -135,11 +126,6 @@ enum NetEvent {
         link_type: LinkType,
         accept_tx: mpsc::UnboundedSender<bool>,
     },
-    TransferProgress {
-        id: u64,
-        file_index: usize,
-        transferred: u64,
-    },
     TransferComplete {
         id: u64,
     },
@@ -167,14 +153,6 @@ impl App {
             send_secret: None,
             secret_hex: None,
         }
-    }
-}
-
-fn short_ticket(ticket: &str) -> String {
-    if ticket.len() <= 12 {
-        ticket.to_string()
-    } else {
-        format!("{}…{}", &ticket[..6], &ticket[ticket.len() - 6..])
     }
 }
 
@@ -247,15 +225,11 @@ async fn run_app_inner(
     loop {
         terminal.draw(|f| render_ui(f, app))?;
 
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    if handle_key(key, app, &net_event_tx).await? {
-                        break;
-                    }
-                }
-                _ => {}
-            }
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && handle_key(key, app, &net_event_tx).await?
+        {
+            break;
         }
 
         while let Ok(event) = net_event_rx.try_recv() {
@@ -442,8 +416,8 @@ async fn execute_command(
         _ => {}
     }
 
-    if cmd.starts_with("/send ") {
-        let path = cmd[6..].trim();
+    if let Some(path) = cmd.strip_prefix("/send ") {
+        let path = path.trim();
         if path.is_empty() {
             app.error = Some("usage: /send <path>".to_string());
             app.screen = Screen::Error;
@@ -494,8 +468,8 @@ async fn execute_command(
         app.screen = Screen::Transfers;
         app.status_message = Some("preparing send…".to_string());
         Ok(false)
-    } else if cmd.starts_with("/receive ") {
-        let ticket = cmd[9..].trim();
+    } else if let Some(ticket) = cmd.strip_prefix("/receive ") {
+        let ticket = ticket.trim();
         if ticket.is_empty() {
             app.error = Some("usage: /receive <ticket>".to_string());
             app.screen = Screen::Error;
@@ -534,7 +508,6 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
                     name: e.name.clone(),
                     size: e.size,
                     transferred: 0,
-                    last_transferred: 0,
                     status: Status::Waiting,
                 })
                 .collect();
@@ -550,37 +523,11 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
                 files: transfer_files,
                 status: Status::Waiting,
                 link_type,
-                ticket: None,
-                secret_hex: None,
-                reveal_secret: false,
                 error: None,
-                total_transferred: 0,
-                last_update: Instant::now(),
                 speed_samples: VecDeque::new(),
                 accept_tx: Some(accept_tx),
             });
             app.next_id = app.next_id.wrapping_add(1);
-        }
-        NetEvent::TransferProgress {
-            id,
-            file_index,
-            transferred,
-        } => {
-            if let Some(t) = app.transfers.iter_mut().find(|t| t.id == id) {
-                if let Some(f) = t.files.get_mut(file_index) {
-                    let delta = transferred.saturating_sub(f.transferred);
-                    f.transferred = transferred;
-                    f.last_transferred = transferred;
-                    f.status = Status::Active;
-                    t.speed_samples.push_back((Instant::now(), delta));
-                    while t.speed_samples.len() > 60 {
-                        t.speed_samples.pop_front();
-                    }
-                }
-                t.status = Status::Active;
-                t.total_transferred = t.files.iter().map(|f| f.transferred).sum();
-                t.last_update = Instant::now();
-            }
         }
         NetEvent::TransferComplete { id } => {
             if let Some(t) = app.transfers.iter_mut().find(|t| t.id == id) {
@@ -618,7 +565,7 @@ fn handle_net_event(event: NetEvent, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Build the iroh endpoint (direct + relay).
+// Build the iroh endpoint (direct + relay).
 // --- Background network tasks ---
 
 /// Send task: bind endpoint, create ticket, accept connections, serve each via dropwire-core.
@@ -642,33 +589,28 @@ async fn send_task(
         secret_hex,
     });
 
-    loop {
-        match endpoint.accept().await {
-            Some(incoming) => {
-                let event_tx = event_tx.clone();
-                let files = files.clone();
-                tokio::spawn(async move {
-                    match serve_connection(incoming, &secret, files, event_tx.clone()).await {
-                        Ok(true) => {
-                            let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
-                        }
-                        Ok(false) => {
-                            let _ = event_tx.send(NetEvent::TransferFailed {
-                                id: 0,
-                                error: "delivery unconfirmed".to_string(),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(NetEvent::TransferFailed {
-                                id: 0,
-                                error: e.to_string(),
-                            });
-                        }
-                    }
-                });
+    while let Some(incoming) = endpoint.accept().await {
+        let event_tx = event_tx.clone();
+        let files = files.clone();
+        tokio::spawn(async move {
+            match serve_connection(incoming, &secret, files, event_tx.clone()).await {
+                Ok(true) => {
+                    let _ = event_tx.send(NetEvent::TransferComplete { id: 0 });
+                }
+                Ok(false) => {
+                    let _ = event_tx.send(NetEvent::TransferFailed {
+                        id: 0,
+                        error: "delivery unconfirmed".to_string(),
+                    });
+                }
+                Err(e) => {
+                    let _ = event_tx.send(NetEvent::TransferFailed {
+                        id: 0,
+                        error: e.to_string(),
+                    });
+                }
             }
-            None => break,
-        }
+        });
     }
 
     Ok(())
@@ -729,13 +671,10 @@ async fn receive_task(
     });
 
     // Wait for accept/decline from UI.
-    let accepted = match accept_rx.recv().await {
-        Some(true) => true,
-        _ => false,
-    };
+    let accepted = matches!(accept_rx.recv().await, Some(true));
 
     if accepted {
-        tx.write_all(&[b'Y']).await?;
+        tx.write_all(b"Y").await?;
         tx.flush().await?;
         let saved = read_file_data(&mut rx, &entries, &dir).await?;
         let saved_names: Vec<String> = saved
@@ -752,7 +691,7 @@ async fn receive_task(
         tx.write_all(b"ok").await?;
         tx.flush().await?;
     } else {
-        tx.write_all(&[b'N']).await?;
+        tx.write_all(b"N").await?;
         tx.flush().await?;
     }
 
@@ -874,41 +813,22 @@ fn render_empty(f: &mut ratatui::Frame, area: Rect) {
         .alignment(Alignment::Left);
     f.render_widget(p, area);
 }
-
 fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let outgoing: Vec<&Transfer> = app
-        .transfers
-        .iter()
-        .filter(|t| matches!(t.direction, Direction::Outgoing))
-        .collect();
     let incoming: Vec<&Transfer> = app
         .transfers
         .iter()
         .filter(|t| matches!(t.direction, Direction::Incoming))
         .collect();
 
-    let has_outgoing = !outgoing.is_empty();
     let has_incoming = !incoming.is_empty();
 
-    let constraints: Vec<Constraint> = match (has_outgoing, has_incoming) {
-        (true, true) => {
-            let mut c = vec![Constraint::Length(1)];
-            c.push(Constraint::Length((outgoing.len() * 4 + 2) as u16));
-            c.push(Constraint::Length(1));
-            c.push(Constraint::Length((incoming.len() * 4 + 2) as u16));
-            c
-        }
-        (true, false) => vec![
-            Constraint::Length(1),
-            Constraint::Length((outgoing.len() * 4 + 2) as u16),
-            Constraint::Min(0),
-        ],
-        (false, true) => vec![
-            Constraint::Min(0),
+    let constraints: Vec<Constraint> = if has_incoming {
+        vec![
             Constraint::Length(1),
             Constraint::Length((incoming.len() * 4 + 2) as u16),
-        ],
-        (false, false) => vec![Constraint::Min(0)],
+        ]
+    } else {
+        vec![Constraint::Min(0)]
     };
 
     let chunks = Layout::default()
@@ -916,34 +836,11 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
         .constraints(constraints)
         .split(area);
 
-    let mut idx = 0;
-    if has_outgoing {
-        let label = Paragraph::new("SENDING")
-            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::NONE));
-        f.render_widget(label, chunks[idx]);
-        idx += 1;
-        let transfer_chunks = Layout::default()
-            .direction(LayoutDirection::Vertical)
-            .constraints(
-                outgoing
-                    .iter()
-                    .map(|_| Constraint::Length(4))
-                    .collect::<Vec<_>>(),
-            )
-            .split(chunks[idx]);
-        idx += 1;
-        for (i, t) in outgoing.iter().enumerate() {
-            render_transfer(f, transfer_chunks[i], t, app.selected_transfer == i);
-        }
-    }
-
     if has_incoming {
         let label = Paragraph::new("INCOMING")
             .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
             .block(Block::default().borders(Borders::NONE));
-        f.render_widget(label, chunks[idx]);
-        idx += 1;
+        f.render_widget(label, chunks[0]);
         let transfer_chunks = Layout::default()
             .direction(LayoutDirection::Vertical)
             .constraints(
@@ -952,13 +849,13 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
                     .map(|_| Constraint::Length(4))
                     .collect::<Vec<_>>(),
             )
-            .split(chunks[idx]);
+            .split(chunks[1]);
         for (i, t) in incoming.iter().enumerate() {
             render_transfer(f, transfer_chunks[i], t, app.selected_transfer == i);
         }
     }
 
-    if !has_outgoing && !has_incoming {
+    if !has_incoming {
         let p = Paragraph::new("No transfers.")
             .style(Style::default().fg(MUTED))
             .block(Block::default().borders(Borders::NONE));
@@ -968,7 +865,6 @@ fn render_transfers(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, selected: bool) {
     let direction_char = match transfer.direction {
-        Direction::Outgoing => "↑",
         Direction::Incoming => "↓",
     };
     let link_str = match transfer.link_type {
@@ -981,14 +877,12 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
         .iter()
         .fold((0, 0), |(t, d), f| (t + f.size, d + f.transferred));
 
-    let pct = if total > 0 { done * 100 / total } else { 0 };
+    let pct = done.saturating_mul(100).saturating_div(total);
 
     let status_style = match transfer.status {
         Status::Complete => Style::default().fg(STATUS_GREEN),
-        Status::Active => Style::default().fg(STATUS_YELLOW),
         Status::Failed => Style::default().fg(STATUS_RED),
         Status::Waiting => Style::default().fg(MUTED),
-        Status::Queued => Style::default().fg(MUTED),
     };
 
     let now = Instant::now();
@@ -1055,10 +949,11 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
         },
     );
 
-    if inner.height >= 2 && primary.is_some() {
-        let file = primary.unwrap();
+    if inner.height >= 2
+        && let Some(file) = primary
+    {
         let remaining = file.size.saturating_sub(file.transferred);
-        let eta_secs = if speed > 0 { remaining / speed } else { 0 };
+        let eta_secs = remaining.saturating_div(speed);
         let line2 = format!(
             "   {}/{}   {} left   {}",
             human(file.transferred),
@@ -1070,10 +965,8 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
             },
             match transfer.status {
                 Status::Waiting => "waiting for accept…",
-                Status::Active => "transferring…",
                 Status::Complete => "complete",
                 Status::Failed => "failed",
-                Status::Queued => "queued",
             }
         );
         f.render_widget(
@@ -1104,56 +997,20 @@ fn render_transfer(f: &mut ratatui::Frame, area: Rect, transfer: &Transfer, sele
         );
     }
 
-    if inner.height >= 4 {
-        match transfer.direction {
-            Direction::Outgoing => {
-                if let Some(ticket) = &transfer.ticket {
-                    let line4 = format!("code: {} [copy]", short_ticket(ticket));
-                    f.render_widget(
-                        Paragraph::new(Line::from(Span::raw(line4))),
-                        Rect {
-                            x: inner.x,
-                            y: inner.y + 3,
-                            width: inner.width,
-                            height: 1,
-                        },
-                    );
-                }
-                if let Some(secret) = &transfer.secret_hex {
-                    let display = if transfer.reveal_secret {
-                        format!("secret: {} [hide]", secret)
-                    } else {
-                        "secret: ••••••••••••••••  [ reveal ]".to_string()
-                    };
-                    f.render_widget(
-                        Paragraph::new(Line::from(Span::raw(display))),
-                        Rect {
-                            x: inner.x,
-                            y: inner.y + 4.min(inner.height.saturating_sub(1)),
-                            width: inner.width,
-                            height: 1,
-                        },
-                    );
-                }
-            }
-            Direction::Incoming => {
-                if matches!(transfer.status, Status::Waiting) {
-                    let line4 = "  [ A ]ccept   [ D ]ecline";
-                    f.render_widget(
-                        Paragraph::new(Line::from(Span::styled(
-                            line4,
-                            Style::default().fg(STATUS_YELLOW),
-                        ))),
-                        Rect {
-                            x: inner.x,
-                            y: inner.y + 3,
-                            width: inner.width,
-                            height: 1,
-                        },
-                    );
-                }
-            }
-        }
+    if inner.height >= 4 && matches!(transfer.status, Status::Waiting) {
+        let line4 = "  [ A ]ccept   [ D ]ecline";
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                line4,
+                Style::default().fg(STATUS_YELLOW),
+            ))),
+            Rect {
+                x: inner.x,
+                y: inner.y + 3,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 }
 
@@ -1211,7 +1068,7 @@ fn render_command(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn render_command_popup(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let commands = vec![
+    let commands = [
         ("/send <path>", "send a file or folder"),
         ("/receive <ticket>", "download a transfer"),
         ("/help", "show this help"),

@@ -7,7 +7,7 @@ use iroh::{
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{
     io::{IsTerminal, Write as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, time::timeout};
@@ -100,13 +100,15 @@ async fn main() -> Result<()> {
         }) => {
             receive(
                 &ticket,
-                dir,
-                stdout,
-                json,
-                secret_env.as_deref(),
-                secret_file.as_deref(),
-                yes,
-                max_size,
+                ReceiveOptions {
+                    dir,
+                    stdout,
+                    json,
+                    secret_env,
+                    secret_file,
+                    yes,
+                    max_size,
+                },
             )
             .await
         }
@@ -176,7 +178,7 @@ async fn send(
     no_ignore: bool,
     include_hidden: bool,
 ) -> Result<()> {
-    let pipe = files.len() == 1 && files[0] == PathBuf::from("-");
+    let pipe = files.len() == 1 && files[0] == Path::new("-");
     if !pipe {
         for f in &files {
             ensure!(f.exists(), "{} does not exist", f.display());
@@ -347,28 +349,39 @@ async fn serve(
     Ok(confirmed)
 }
 
-async fn receive(
-    ticket: &str,
+#[derive(Clone, Debug)]
+struct ReceiveOptions {
     dir: PathBuf,
     stdout: bool,
     json: bool,
-    secret_env: Option<&str>,
-    secret_file: Option<&std::path::Path>,
+    secret_env: Option<String>,
+    secret_file: Option<PathBuf>,
     yes: bool,
     max_size: Option<u64>,
-) -> Result<()> {
+}
+
+async fn receive(ticket: &str, opts: ReceiveOptions) -> Result<()> {
+    let ReceiveOptions {
+        dir,
+        stdout,
+        json,
+        secret_env,
+        secret_file,
+        yes,
+        max_size,
+    } = opts;
     let ticket: EndpointTicket = ticket.parse().context("invalid ticket")?;
 
     // Read the secret (never from a command argument - fixes M1). Prompts
     // invisibly on a TTY; reads one line from piped stdin for automation.
-    let secret_hex = read_secret(secret_env, secret_file)?;
+    let secret_hex = read_secret(secret_env.as_deref(), secret_file.as_deref())?;
     let secret = hex::decode(secret_hex.trim()).context("secret must be hex")?;
     let secret_arr: [u8; 16] = secret
         .as_slice()
         .try_into()
         .context("secret must be 16 bytes")?;
 
-    let pipe_mode = stdout || dir == PathBuf::from("-");
+    let pipe_mode = stdout || dir == Path::new("-");
     let endpoint = build_endpoint().await?;
 
     if pipe_mode {
