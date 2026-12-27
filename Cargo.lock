@@ -635,6 +635,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "dropwire-core",
  "getrandom 0.4.4",
  "hex",
  "iroh",
@@ -645,7 +646,12 @@ dependencies = [
 
 [[package]]
 name = "dropwire-core"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tokio",
+]
 
 [[package]]
 name = "dropwire-desktop"
