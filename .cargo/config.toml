@@ -1,2 +1,4 @@
 [target.x86_64-pc-windows-msvc]
-linker = "C:\\Users\\NEW USER\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib\\..\\bin\\rust-lld.exe"
+# Statically link the MSVC CRT so `dropwire.exe` runs on a fresh Windows PC
+# with no Visual C++ Redistributable installed.
+rustflags = ["-C", "target-feature=+crt-static"]
