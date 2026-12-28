@@ -48,72 +48,26 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-/// Block-letter font: every letter is 6 cells wide and 7 cells tall.
-const LETTER_D: &[&str] = &[
-    "██████",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██████",
-];
-const LETTER_R: &[&str] = &[
-    "██████",
-    "██  ██",
-    "██  ██",
-    "██████",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-];
-const LETTER_O: &[&str] = &[
-    "██████",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-    "██████",
-];
-const LETTER_P: &[&str] = &[
-    "██████",
-    "██  ██",
-    "██  ██",
-    "██████",
-    "██    ",
-    "██    ",
-    "██    ",
-];
-const LETTER_W: &[&str] = &[
-    "██  ██",
-    "██  ██",
-    "███ ██",
-    "██ ███",
-    "██  ██",
-    "██  ██",
-    "██  ██",
-];
-const LETTER_I: &[&str] = &[
-    "██████",
-    "  ██  ",
-    "  ██  ",
-    "  ██  ",
-    "  ██  ",
-    "  ██  ",
-    "██████",
-];
-const LETTER_E: &[&str] = &[
-    "██████",
-    "██    ",
-    "██    ",
-    "██████",
-    "██    ",
-    "██    ",
-    "██████",
+/// The banner logo is exactly 62 columns wide and 6 rows tall (block letters).
+const LOGO_HEIGHT: usize = 6;
+
+/// The logo artwork, verbatim.
+const LOGO_LINES: [&str; LOGO_HEIGHT] = [
+    "██████╗ ██████╗  ██████╗ ██████╗ ██╗    ██╗██╗██████╗ ███████╗",
+    "██╔══██╗██╔══██╗██╔═══██╗██╔══██╗██║    ██║██║██╔══██╗██╔════╝",
+    "██║  ██║██████╔╝██║   ██║██████╔╝██║ █╗ ██║██║██████╔╝█████╗",
+    "██║  ██║██╔══██╗██║   ██║██╔═══╝ ██║███╗██║██║██╔══██╗██╔══╝",
+    "██████╔╝██║  ██║╚██████╔╝██║     ╚███╔███╔╝██║██║  ██║███████╗",
+    "╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝      ╚══╝╚══╝ ╚═╝╚═╝  ╚═╝╚══════╝",
 ];
 
-const LETTER_HEIGHT: usize = 7;
+/// Build the banner logo. Returns one String per row (6 rows, or 1 when compact).
+fn logo_lines(compact: bool) -> Vec<String> {
+    if compact {
+        return vec!["DROPWIRE".to_string()];
+    }
+    LOGO_LINES.iter().map(|s| (*s).to_string()).collect()
+}
 
 /// Codes expire after this duration (no rendezvous / PAKE yet).
 const CODE_EXPIRY: Duration = Duration::from_hours(1);
@@ -199,6 +153,7 @@ struct App {
     asking_secret: bool,
     secret_input: String,
     copy_notice: Option<(String, Instant)>,
+    show_help: bool,
 }
 
 impl App {
@@ -217,6 +172,7 @@ impl App {
             asking_secret: false,
             secret_input: String::new(),
             copy_notice: None,
+            show_help: false,
         }
     }
 }
@@ -242,26 +198,6 @@ fn speed_graph(samples: &[(Instant, u64)], width: usize) -> String {
     } else {
         out
     }
-}
-
-/// Build the block-letter "DROPWIRE" logo. Returns one String per row.
-fn logo_lines(compact: bool) -> Vec<String> {
-    if compact {
-        return vec!["DROPWIRE".to_string()];
-    }
-    let letters: &[&[&str]] = &[
-        LETTER_D, LETTER_R, LETTER_O, LETTER_P, LETTER_W, LETTER_I, LETTER_R, LETTER_E,
-    ];
-    let mut lines = vec![String::new(); LETTER_HEIGHT];
-    for (i, letter) in letters.iter().enumerate() {
-        for (row, cells) in letter.iter().enumerate() {
-            if i > 0 {
-                lines[row].push(' ');
-            }
-            lines[row].push_str(cells);
-        }
-    }
-    lines
 }
 
 /// Public entry point: sets up terminal, runs the async app, restores terminal.
@@ -462,6 +398,13 @@ async fn handle_key(
     }
 
     // Normal mode.
+    if app.show_help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => app.show_help = false,
+            _ => {}
+        }
+        return Ok(false);
+    }
     match key.code {
         KeyCode::Char('/') => {
             app.mode = Mode::Command;
@@ -472,9 +415,7 @@ async fn handle_key(
             return Ok(true);
         }
         KeyCode::Char('?') => {
-            app.status =
-                "/: palette   /send <path>   /receive <ticket>   /help   /quit   q: quit   ?: help"
-                    .to_string();
+            app.show_help = true;
         }
         KeyCode::Char('a') => {
             let accept_tx = app.transfers.get(app.selected_transfer).and_then(|t| {
@@ -561,13 +502,7 @@ async fn execute_command(
     match cmd {
         "quit" | "q" => return Ok(true),
         "help" => {
-            app.status = "/send <path>   send a file or folder\n\
-                         /receive <ticket>   download a transfer\n\
-                         /help           show this help\n\
-                         /quit           exit dropwire\n\
-                         A/D             accept/decline incoming\n\
-                         q               quit   ?               help"
-                .to_string();
+            app.show_help = true;
             return Ok(false);
         }
         _ => {}
@@ -914,7 +849,7 @@ fn render_ui(f: &mut Frame, app: &App) {
     let size = f.size();
     let compact = size.width < 70;
 
-    let logo_h = if compact { 1 } else { LETTER_HEIGHT as u16 };
+    let logo_h = if compact { 1 } else { LOGO_HEIGHT as u16 };
     let filtered = if app.mode == Mode::Command {
         filtered_commands(app)
     } else {
@@ -932,17 +867,23 @@ fn render_ui(f: &mut Frame, app: &App) {
             Constraint::Min(0),             // body
             Constraint::Length(popup_h),    // palette
             Constraint::Length(1),          // status
-            Constraint::Length(1),          // input
+            Constraint::Length(1),          // input (full width)
+            Constraint::Length(1),          // hints (below input)
         ])
         .split(size);
 
     render_header(f, chunks[0], app, compact);
-    render_body(f, chunks[1], app);
+    if app.show_help {
+        render_help(f, chunks[1], app);
+    } else {
+        render_body(f, chunks[1], app);
+    }
     if app.mode == Mode::Command {
         render_command_popup(f, chunks[2], app, &filtered);
     }
     render_status(f, chunks[3], app);
     render_input(f, chunks[4], app);
+    render_hints(f, chunks[5], app);
 }
 
 fn render_header(f: &mut Frame, area: Rect, _app: &App, compact: bool) {
@@ -1003,7 +944,7 @@ fn render_body(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_welcome(f: &mut Frame, area: Rect) {
-    let x_pad = area.width.saturating_sub(52) / 2;
+    let x_pad = area.width.saturating_sub(56) / 2;
     let inner = Rect {
         x: area.x + x_pad.min(area.width),
         y: area.y,
@@ -1011,12 +952,6 @@ fn render_welcome(f: &mut Frame, area: Rect) {
         height: area.height,
     };
     let lines = vec![
-        Line::from(""),
-        Line::from(""),
-        Line::from(Span::styled(
-            "DROPWIRE",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )),
         Line::from(""),
         Line::from(Span::styled(
             "Send files straight to another computer.",
@@ -1034,16 +969,20 @@ fn render_welcome(f: &mut Frame, area: Rect) {
         )),
         Line::from(Span::raw("   receive a transfer")),
         Line::from(Span::styled(
+            "/help",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw("   show this help")),
+        Line::from(Span::styled(
             "/quit",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::raw("   exit dropwire")),
         Line::from(""),
         Line::from(Span::styled(
-            '>'.to_string(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            "A / D accept or decline an incoming transfer.",
+            Style::default().fg(MUTED),
         )),
-        Line::from(Span::raw(" type a command")),
         Line::from(""),
         Line::from(""),
     ];
@@ -1369,44 +1308,59 @@ fn render_status(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_input(f: &mut Frame, area: Rect, app: &App) {
-    let (prompt, display, hint): (String, String, String) = if app.asking_secret {
-        (
-            "secret: ".to_string(),
-            "•".repeat(app.secret_input.len()),
-            "Enter: submit   Esc: cancel".to_string(),
-        )
-    } else if app.mode == Mode::Command {
-        (
-            "> ".to_string(),
-            app.command.clone(),
-            "↑↓: navigate   Tab: run   Enter: run   Esc: close".to_string(),
-        )
+    let (prompt, display) = if app.asking_secret {
+        ("secret: ".to_string(), "•".repeat(app.secret_input.len()))
     } else {
-        (
-            "> ".to_string(),
-            app.command.clone(),
-            "/: palette   q: quit   ?: help".to_string(),
-        )
+        ("> ".to_string(), app.command.clone())
     };
-
     let line = format!("{prompt}{display}");
     let input =
         Paragraph::new(Line::from(Span::raw(line))).block(Block::default().borders(Borders::ALL));
+    // Full-width input box on its own row; hints are rendered on the row below.
+    f.render_widget(input, area);
+}
 
-    let hint_w = hint.len() + 2;
-    let chunks = Layout::default()
-        .direction(LayoutDirection::Horizontal)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(hint_w.min(area.width as usize) as u16),
-        ])
-        .split(area);
+fn render_hints(f: &mut Frame, area: Rect, app: &App) {
+    let hint = if app.show_help {
+        "Esc / q: close help".to_string()
+    } else if app.asking_secret {
+        "Enter: submit   Esc: cancel".to_string()
+    } else if app.mode == Mode::Command {
+        "↑↓: navigate   Tab: run   Enter: run   Esc: close".to_string()
+    } else {
+        "/: palette   q: quit   ?: help".to_string()
+    };
+    let p = Paragraph::new(Span::styled(hint, Style::default().fg(MUTED)))
+        .block(Block::default().borders(Borders::NONE));
+    f.render_widget(p, area);
+}
 
-    f.render_widget(input, chunks[0]);
-    f.render_widget(
-        Paragraph::new(Span::styled(hint, Style::default().fg(MUTED))),
-        chunks[1],
-    );
+fn render_help(f: &mut Frame, area: Rect, _app: &App) {
+    let items = [
+        ("/send <path>", "send a file or folder"),
+        ("/receive <ticket>", "receive a transfer"),
+        ("/help", "show this help"),
+        ("/quit", "exit dropwire"),
+        ("A / D", "accept / decline incoming"),
+    ];
+    let list: Vec<ListItem> = items
+        .iter()
+        .map(|(cmd, desc)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    *cmd,
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(*desc, Style::default().fg(MUTED)),
+            ]))
+        })
+        .collect();
+    let list = List::new(list).block(Block::default().borders(Borders::ALL).title(Span::styled(
+        "HELP",
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    f.render_widget(list, area);
 }
 
 // --- messages between TUI loop and background network task ---
@@ -1522,7 +1476,10 @@ mod tests {
         let result = rt
             .block_on(execute_command(app.command.clone(), &mut app, tx))
             .unwrap();
-        assert!(!result);
-        assert!(app.status.contains("/send"));
+        assert!(!result, "/help must not quit");
+        assert!(
+            app.show_help,
+            "/help should be recognized and open the help panel"
+        );
     }
 }
