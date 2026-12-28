@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC CRT so `dropwire.exe` runs on a fresh Windows PC
+# with no Visual C++ Redistributable installed.
+rustflags = ["-C", "target-feature=+crt-static"]
