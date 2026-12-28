@@ -1,0 +1,64 @@
+name: Installer verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v0.2.0, or latest)"
+        required: false
+        default: "latest"
+  push:
+    tags: ['v*']
+
+jobs:
+  shell-installer:
+    name: Shell installer on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Install via shell installer
+        shell: bash
+        env:
+          DROPWIRE_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          set -euo pipefail
+          V="${{ inputs.version || 'latest' }}"
+          URL="https://github.com/AbdulSobur1/dropwire/releases/download/${V}/dropwire-installer.sh"
+          curl --proto '=https' --tlsv1.2 -LsSf "$URL" | sh
+          echo "$DROPWIRE_INSTALL_DIR" >> "$GITHUB_PATH"
+      - name: Confirm dropwire --version
+        shell: bash
+        run: |
+          set -euo pipefail
+          dropwire --version
+          dropwire --version | grep -q "0.2.0"
+          echo "SHELL INSTALLER OK on ${{ matrix.os }}"
+
+  powershell-installer:
+    name: PowerShell installer on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - name: Install via powershell installer
+        shell: pwsh
+        env:
+          DROPWIRE_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $V = "${{ inputs.version || 'latest' }}"
+          $URL = "https://github.com/AbdulSobur1/dropwire/releases/download/$V/dropwire-installer.ps1"
+          powershell -ExecutionPolicy Bypass -c "irm $URL | iex"
+          $env:PATH = "$env:DROPWIRE_INSTALL_DIR;$env:PATH"
+      - name: Confirm dropwire --version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dropwire --version
+          if (-not (dropwire --version -match '0\.2\.0')) { exit 1 }
+          Write-Host "POWERSHELL INSTALLER OK on windows-latest"
